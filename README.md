@@ -20,7 +20,7 @@ py -m pip install -r requirements.txt
 py -m uvicorn backend:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Open `http://localhost:5173`.
+Open `http://localhost:5173`. To exercise authenticated API history locally, set `VITE_API_URL=http://127.0.0.1:8000` in the frontend environment and allow the frontend origin with `CORS_ORIGINS=http://localhost:5173` in the API environment. Without that URL, the browser uses the clearly labelled local demo.
 
 ## Manual hosting
 
@@ -30,9 +30,10 @@ The React frontend can be hosted on Vercel. The FastAPI backend must be hosted s
 
 1. Push this project to a GitHub repository.
 2. In Render, choose **New + → Blueprint**, connect the repository, and approve the `render.yaml` service.
-3. Set `CORS_ORIGINS` to the final Vercel origin, for example `https://rakshak-family.vercel.app` (no trailing slash).
+3. Set `CORS_ORIGINS` to the final Vercel origin, for example `https://rakshak-01.vercel.app` (no trailing slash).
 4. Deploy and wait for the service URL, for example `https://rakshak-api.onrender.com`.
 5. Test `https://YOUR-API.onrender.com/api/health` and confirm it returns `status: ok`.
+6. For durable hosted data, create a managed PostgreSQL database and set the API's `DATABASE_URL` to its private connection URL. The default SQLite file is suitable for local development; free web-service filesystems may be ephemeral.
 
 ### 2. Host the frontend on Vercel
 
@@ -44,7 +45,9 @@ The React frontend can be hosted on Vercel. The FastAPI backend must be hosted s
 
 ### Demo limitations before public use
 
-The current API stores accounts, sessions, alerts, reports, and scans in process memory. They reset when the service restarts and are not protected by durable database access controls. Use the deployment for a demo only until persistent storage, verified session authorization, rate limiting, and production secrets are configured. Do not enter real credentials or sensitive financial information.
+The API persists user accounts, hashed expiring sessions, derived scan summaries, and private per-account indicator reports in SQLite or PostgreSQL. Raw message text and complete submitted URLs are not stored in scan history. Community indicators are private to the submitting account; there is no shared public threat feed. Sample family members and family invitations are demo-only.
+
+For a public production service, use managed PostgreSQL with backups, configure HTTPS and exact CORS origins, add rate limiting and abuse monitoring, and review account recovery and session controls. Do not enter OTPs, UPI PINs, passwords, or other banking credentials. Do not treat the scores as confirmation that a transaction or website is malicious or safe.
 
 ## Test
 
@@ -61,8 +64,8 @@ py -m pytest -q
 
 ## External services
 
-When `VITE_API_URL` is unset, the frontend uses a transparent local rule-based screening demo and stores demo activity in this browser's local storage. This lets the guided message → payment pause → guardian alert scenario run without an API. That activity does not sync across devices.
+When `VITE_API_URL` is unset, the frontend uses a transparent local rule-based screening demo and stores demo activity in this browser's local storage. This lets the guided message → payment pause → guardian alert scenario run without an API. That activity does not sync across devices. The URL scanner inspects URL structure only, never opens a link, and does not check TLS certificates or a live threat feed.
 
-Setting `VITE_API_URL` enables calls to the FastAPI service, but the service currently keeps users, sessions, alerts, reports, and scans in process memory. They reset when the service restarts and are not protected by production authentication or database access controls. Gemini and Supabase are not integrated in the current code; adding their keys will not enable those services. Do not enter real credentials or sensitive financial information.
+Setting `VITE_API_URL` enables the FastAPI service, including token-authenticated, account-scoped history and private reports. Gemini and Supabase are not integrated in the current code; adding their keys will not enable those services. Rate limiting and external threat-intelligence checks are also not configured.
 
 Rakshak provides screening and educational guidance. It does not guarantee scam detection, verify a UPI recipient, intercept or freeze real payments, or provide forensic deepfake verification.

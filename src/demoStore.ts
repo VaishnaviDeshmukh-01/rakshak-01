@@ -10,6 +10,8 @@ export type ActivityRecord = {
   severity?: 'low' | 'medium' | 'high'
   reviewed?: boolean
   dismissed?: boolean
+  findings?: string[]
+  explanation?: string
 }
 
 const STORAGE_KEY = 'rakshak-demo-activity-v1'

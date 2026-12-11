@@ -1,16 +1,21 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
+import ipaddress
+import math
 import os
 import re
 import secrets
 from typing import Literal
 from urllib.parse import parse_qs, urlparse
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
+from storage import create_auth_session, create_community_report, create_user, get_analytics, get_user_by_email, get_user_for_session, list_community_reports, list_safety_events, record_safety_event, revoke_auth_session
 
 app = FastAPI(title="Rakshak API", version="1.0.0")
+bearer_scheme = HTTPBearer(auto_error=False)
 allowed_origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if origin.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=allowed_origins, allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
 
@@ -21,13 +26,14 @@ family_members = [
     {"id": "1", "name": "Aarav Sharma", "role": "Parent", "status": "Protected", "initials": "AS"},
     {"id": "2", "name": "Meera Sharma", "role": "Guardian", "status": "Online", "initials": "MS"},
 ]
-users: dict[str, dict] = {}
-sessions: dict[str, str] = {}
 invitations: list[dict] = []
 
 class ScanRequest(BaseModel):
     text: str = Field(min_length=1, max_length=10000)
     media_type: Literal["text", "url"] = "text"
+
+class UrlRequest(BaseModel):
+    value: str = Field(min_length=1, max_length=2048)
 
 class UpiRequest(BaseModel):
     value: str = Field(min_length=1, max_length=2000)
@@ -56,6 +62,30 @@ def hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
     return digest, password_salt
 
 
+def require_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)) -> dict:
+    if credentials is None:
+        raise HTTPException(status_code=401, detail="Sign in to access saved account data.")
+    token_hash = hashlib.sha256(credentials.credentials.encode()).hexdigest()
+    user = get_user_for_session(token_hash)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Session expired. Sign in again.")
+    return user
+
+
+def normalize_email(value: str) -> str:
+    email = value.strip().lower()
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        raise HTTPException(status_code=422, detail="Enter a valid email address.")
+    return email
+
+
+def issue_session(user_id: str) -> str:
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    create_auth_session(token_hash, user_id, datetime.now(timezone.utc) + timedelta(days=7))
+    return token
+
+
 def detect_scam(text: str, media_type: str) -> dict:
     sample = text.lower()
     red_flags: list[str] = []
@@ -64,11 +94,15 @@ def detect_scam(text: str, media_type: str) -> dict:
     category = "No obvious scam indicators"
     score = 8
 
+    def has_term(term: str) -> bool:
+        phrase = r"\s+".join(re.escape(part) for part in term.split())
+        return re.search(rf"(?<![a-z0-9]){phrase}(?![a-z0-9])", sample) is not None
+
     def has_any(*terms: str) -> bool:
-        return any(term in sample for term in terms)
+        return any(has_term(term) for term in terms)
 
     authority = has_any("police", "cbi", "crime branch", "customs officer", "court officer")
-    arrest = has_any("arrest", "digital arrest", "under investigation", "case against you")
+    arrest = has_any("arrest", "arresting", "digital arrest", "under investigation", "case against you")
     money_request = has_any("pay", "payment", "money", "transfer", "upi", "fine", "fee", "deposit")
     urgency = has_any("urgent", "immediately", "within 24 hours", "today", "right now", "now")
     link_match = re.search(r"(?:https?://|www\.|bit\.ly/|tinyurl\.com/|t\.co/)[^\s]+", sample)
@@ -78,12 +112,12 @@ def detect_scam(text: str, media_type: str) -> dict:
         category = "Digital arrest impersonation"
         red_flags.extend(["Police or agency impersonation", "Threat of arrest"])
         techniques.extend(["Fear", "Authority pressure"])
-        evidence.extend([term for term in ("police", "cbi", "arrest", "investigation") if term in sample])
+        evidence.extend([term for term in ("police", "cbi", "arrest", "investigation") if has_term(term)])
         if has_any("video call", "stay on the call", "do not tell anyone", "stay alone", "isolate"):
             score += 14
             red_flags.append("Video-call intimidation or isolation")
             techniques.append("Isolation")
-            evidence.extend([term for term in ("video call", "do not tell anyone", "stay alone") if term in sample])
+            evidence.extend([term for term in ("video call", "do not tell anyone", "stay alone") if has_term(term)])
 
     kyc = has_any("kyc", "know your customer") and has_any("expire", "update", "suspend", "block", "verify", "limited")
     if kyc:
@@ -91,7 +125,7 @@ def detect_scam(text: str, media_type: str) -> dict:
         category = "Fake KYC or account-blocking message"
         red_flags.append("KYC or account-blocking pressure")
         techniques.append("Fear of losing account access")
-        evidence.extend([term for term in ("kyc", "expire", "update", "suspend", "block") if term in sample])
+        evidence.extend([term for term in ("kyc", "expire", "update", "suspend", "block") if has_term(term)])
 
     electricity = has_any("electricity", "electric bill", "power bill", "electricity bill") and has_any("disconnect", "disconnection", "cut off", "suspend")
     if electricity:
@@ -99,7 +133,7 @@ def detect_scam(text: str, media_type: str) -> dict:
         category = "Fake electricity bill warning"
         red_flags.append("Threatened service disconnection")
         techniques.append("Urgency and fear")
-        evidence.extend([term for term in ("electricity", "electric bill", "power bill", "disconnect", "disconnection") if term in sample])
+        evidence.extend([term for term in ("electricity", "electric bill", "power bill", "disconnect", "disconnection") if has_term(term)])
 
     otp_request = has_any("otp", "one time password", "verification code") and has_any("share", "tell", "send", "enter", "provide", "reply")
     if otp_request:
@@ -107,34 +141,34 @@ def detect_scam(text: str, media_type: str) -> dict:
         category = "OTP or credential theft attempt"
         red_flags.append("Request to disclose a one-time code")
         techniques.append("Credential harvesting")
-        evidence.extend([term for term in ("otp", "one time password", "verification code", "share", "enter") if term in sample])
+        evidence.extend([term for term in ("otp", "one time password", "verification code", "share", "enter") if has_term(term)])
 
     if has_any("customer support", "customer care", "helpline", "support agent") and has_any("anydesk", "screen share", "remote access", "refund", "install this app"):
         score += 34
         category = "Fake customer-support scam"
         red_flags.append("Support impersonation with remote-access or refund pretext")
         techniques.append("Trust exploitation")
-        evidence.extend([term for term in ("customer support", "customer care", "anydesk", "screen share", "remote access", "refund") if term in sample])
+        evidence.extend([term for term in ("customer support", "customer care", "anydesk", "screen share", "remote access", "refund") if has_term(term)])
 
     if has_any("lottery", "prize winner", "you have won", "claim your reward") and money_request:
         score += 30
         category = "Lottery or reward-fee scam"
         red_flags.append("Prize claim linked to a payment request")
         techniques.extend(["Reward bait", "Financial pressure"])
-        evidence.extend([term for term in ("lottery", "prize winner", "you have won", "claim your reward") if term in sample])
+        evidence.extend([term for term in ("lottery", "prize winner", "you have won", "claim your reward") if has_term(term)])
 
     if has_any("bank account", "account", "debit card") and has_any("blocked", "blocking", "suspended", "frozen"):
         score += 24
         category = "Bank account blocking threat"
         red_flags.append("Threat of account suspension")
         techniques.append("Fear of loss")
-        evidence.extend([term for term in ("bank account", "blocked", "blocking", "suspended", "frozen") if term in sample])
+        evidence.extend([term for term in ("bank account", "blocked", "blocking", "suspended", "frozen") if has_term(term)])
 
     if urgency and money_request:
         score += 18
         red_flags.append("Urgent payment or transfer pressure")
         techniques.append("Artificial urgency")
-        evidence.extend([term for term in ("urgent", "immediately", "within 24 hours", "today", "right now", "now") if term in sample])
+        evidence.extend([term for term in ("urgent", "immediately", "within 24 hours", "today", "right now", "now") if has_term(term)])
     elif urgency:
         score += 8
         red_flags.append("Urgency language")
@@ -150,9 +184,32 @@ def detect_scam(text: str, media_type: str) -> dict:
         explanation = "No obvious scam indicators were found in this text. This screening is not a guarantee of safety."
     else:
         score = min(100, score)
-        level = "Dangerous" if score >= 65 else "Suspicious" if score >= 25 else "Safe"
+        level = "Dangerous" if score >= 65 else "Suspicious" if score >= 30 else "Safe"
         evidence_text = ", ".join(dict.fromkeys(evidence)) or "coercive or unusual wording"
         explanation = f"The message contains indicators such as {evidence_text}. These patterns can be used to pressure people into sharing information or sending money. This screening is not a guarantee."
+
+    risk_tier = "Critical" if score >= 85 else "High" if score >= 65 else "Medium" if score >= 30 else "Low"
+    explanations = {
+        "Police or agency impersonation": "Scammers may impersonate authorities to create fear. Verify through official channels.",
+        "Threat of arrest": "An arrest threat is a coercion signal; do not transfer money under pressure.",
+        "Video-call intimidation or isolation": "Secrecy or staying on a call can prevent you from asking someone you trust for help.",
+        "KYC or account-blocking pressure": "An unexpected account-blocking threat may be used to push you to a fake verification page.",
+        "Threatened service disconnection": "Confirm any utility disconnection notice inside the provider's official app or contact channel.",
+        "Request to disclose a one-time code": "Never share OTPs or verification codes with callers or message senders.",
+        "Urgent payment or transfer pressure": "Urgency discourages independent checking. Pause before paying.",
+        "Unverified link included in the message": "Rakshak did not open or check this link against a live threat feed.",
+    }
+    findings = []
+    base_points = max(1, (score - 8) // max(1, len(set(red_flags))))
+    for index, flag in enumerate(dict.fromkeys(red_flags)):
+        severity = "critical" if "one-time code" in flag.lower() else "high" if any(word in flag.lower() for word in ("arrest", "impersonation", "credential")) else "medium"
+        findings.append({
+            "code": f"message-indicator-{index + 1}",
+            "title": flag,
+            "explanation": explanations.get(flag, "This pattern can occur in scam attempts. Verify independently; it is not proof by itself."),
+            "severity": severity,
+            "points": base_points,
+        })
 
     next_steps = ["Do not share OTPs, UPI PINs, passwords, or banking details.", "Verify the claim using an official contact method."]
     if level != "Safe":
@@ -163,13 +220,16 @@ def detect_scam(text: str, media_type: str) -> dict:
     result = {
         "risk_score": score,
         "risk_level": level,
+        "risk_tier": risk_tier,
         "category": category,
-        "explanation": "The analysis found indicators commonly associated with coercive or deceptive messages. This is a screening result, not a guarantee.",
+        "explanation": explanation,
+        "findings": findings,
         "red_flags": list(dict.fromkeys(red_flags)),
         "psychological_techniques": list(dict.fromkeys(techniques)),
         "evidence": list(dict.fromkeys(evidence)),
         "recommended_next_steps": next_steps,
         "mode": "Rule-based demo",
+        "analysis_mode": "Backend rule-based screen · no AI claim",
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     scans.insert(0, result)
@@ -177,46 +237,123 @@ def detect_scam(text: str, media_type: str) -> dict:
 
 @app.post("/api/auth/register")
 def register(payload: AuthRequest):
-    email = payload.email.strip().lower()
-    if email in users:
+    email = normalize_email(payload.email)
+    if get_user_by_email(email):
         raise HTTPException(status_code=409, detail="An account with this email already exists.")
     password_hash, salt = hash_password(payload.password)
-    user_id = f"user-{len(users)+1}"
-    users[email] = {"id": user_id, "name": payload.name or email.split("@")[0], "email": email, "role": payload.role, "password_hash": password_hash, "salt": salt}
-    token = secrets.token_urlsafe(32)
-    sessions[token] = email
-    return {"token": token, "user": {"id": user_id, "name": users[email]["name"], "email": email, "role": payload.role}}
+    user_id = f"user-{secrets.token_urlsafe(18)}"
+    user = create_user(email, payload.name.strip() or email.split("@")[0], payload.role, password_hash, salt, user_id)
+    return {"token": issue_session(user_id), "user": user}
 
 @app.post("/api/auth/login")
 def login(payload: AuthRequest):
-    email = payload.email.strip().lower()
-    user = users.get(email)
+    email = normalize_email(payload.email)
+    user = get_user_by_email(email)
     if not user:
         raise HTTPException(status_code=401, detail="Invalid demo account details.")
     password_hash, _ = hash_password(payload.password, user["salt"])
     if not secrets.compare_digest(password_hash, user["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid demo account details.")
-    token = secrets.token_urlsafe(32)
-    sessions[token] = email
-    return {"token": token, "user": {"id": user["id"], "name": user["name"], "email": email, "role": user["role"]}}
+    safe_user = {key: user[key] for key in ("id", "name", "email", "role")}
+    return {"token": issue_session(user["id"]), "user": safe_user}
+
+
+@app.post("/api/auth/logout")
+def logout(user: dict = Depends(require_user), credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)):
+    if credentials is not None:
+        revoke_auth_session(hashlib.sha256(credentials.credentials.encode()).hexdigest())
+    return {"status": "signed_out"}
 
 @app.post("/api/family/invitations")
-def invite_family(payload: InviteRequest):
+def invite_family(payload: InviteRequest, user: dict = Depends(require_user)):
     token = secrets.token_urlsafe(24)
-    invitation = {"id": f"invite-{len(invitations)+1}", "name": payload.name.strip(), "status": "Pending", "token": token, "created_at": datetime.now(timezone.utc).isoformat()}
+    invitation = {"id": f"invite-{len(invitations)+1}", "owner_id": user["id"], "name": payload.name.strip(), "status": "Pending", "token": token, "created_at": datetime.now(timezone.utc).isoformat()}
     invitations.insert(0, invitation)
     return {"id": invitation["id"], "name": invitation["name"], "status": invitation["status"]}
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "demo_mode": True, "gemini_configured": bool(os.getenv("GEMINI_API_KEY"))}
+    return {"status": "ok", "demo_mode": True, "history_storage": "sqlite", "gemini_configured": bool(os.getenv("GEMINI_API_KEY"))}
 
 @app.post("/api/scans")
-def create_scan(payload: ScanRequest):
-    return detect_scam(payload.text, payload.media_type)
+def create_scan(payload: ScanRequest, user: dict = Depends(require_user)):
+    result = detect_scam(payload.text, payload.media_type)
+    record_safety_event("message", result, user["id"])
+    return result
+
+@app.post("/api/urls/check")
+def check_url(payload: UrlRequest, user: dict = Depends(require_user)):
+    raw = payload.value.strip()
+    candidate = raw if re.match(r"^[a-z][a-z0-9+.-]*://", raw, re.IGNORECASE) else f"https://{raw}"
+    try:
+        parsed = urlparse(candidate)
+        host = (parsed.hostname or "").lower()
+        parsed.port
+        valid = parsed.scheme in {"http", "https"} and bool(host)
+    except ValueError:
+        parsed = urlparse("")
+        host = ""
+        valid = False
+
+    findings = []
+
+    def add(code: str, title: str, explanation: str, severity: str, points: int, evidence: str = ""):
+        findings.append({"code": code, "title": title, "explanation": explanation, "severity": severity, "points": points, "evidence": evidence})
+
+    if not valid:
+        add("invalid-url", "URL could not be parsed", "Enter a valid HTTP or HTTPS address. Do not follow malformed links.", "medium", 35, raw[:120])
+    else:
+        try:
+            ipaddress.ip_address(host)
+            add("ip-host", "IP address used as website host", "A numeric host hides the domain operator. This is suspicious context, not proof of malicious activity.", "high", 28, host)
+        except ValueError:
+            pass
+        if host in {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd", "buff.ly", "cutt.ly", "rb.gy"}:
+            add("shortener", "Link-shortening service", "The final destination is hidden behind a short link. Verify the destination independently before opening it.", "medium", 22, host)
+        if "xn--" in host:
+            add("punycode", "Encoded internationalized domain", "Encoded labels can make lookalike characters difficult to distinguish. Check the spelling through an official source.", "high", 25, host)
+        if parsed.username or parsed.password:
+            add("userinfo", "Text before the host may mislead", "This URL includes user information before the actual host, which can disguise the destination.", "high", 28, host)
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if port and port not in {80, 443}:
+            add("nonstandard-port", "Non-standard web port", "A non-standard port is uncommon for ordinary account pages; verify the destination before proceeding.", "medium", 12, f":{port}")
+        brands = {"paytm": ("paytm.com",), "phonepe": ("phonepe.com",), "sbi": ("sbi.co.in", "onlinesbi.sbi"), "hdfc": ("hdfcbank.com",), "icici": ("icicibank.com",), "google": ("google.com", "google.co.in")}
+        for brand, domains in brands.items():
+            official = any(host == domain or host.endswith(f".{domain}") for domain in domains)
+            if brand in host and not official:
+                add(f"brand-lookalike-{brand}", "Brand name appears outside its official domain", f"The hostname contains {brand} but is not a known {brand} domain. Brand words do not prove affiliation.", "high", 25, host)
+        if parsed.scheme == "http":
+            add("no-https", "Connection does not use HTTPS", "This URL uses HTTP. HTTPS alone would not prove the site is legitimate.", "low", 10, "http")
+        suspicious = [key for key in parse_qs(parsed.query).keys() if re.match(r"^(redirect|return|continue|next|url|target|token|otp|pin|password|passwd|secret)$", key, re.IGNORECASE)]
+        if suspicious:
+            add("sensitive-url-params", "Sensitive or redirect-style query parameters", "These parameters can pass credentials or redirects. Never enter private information through an unsolicited link.", "medium", min(24, 12 + len(suspicious) * 3), ", ".join(suspicious))
+
+    score = min(100, 5 + sum(item["points"] for item in findings))
+    tier = "Critical" if score >= 85 else "High" if score >= 65 else "Medium" if score >= 30 else "Low"
+    level = "Dangerous" if score >= 65 else "Suspicious" if score >= 30 else "Safe"
+    recommendation = "Do not open or enter information on this address. Find the organization through its official app or a manually typed address." if tier in {"High", "Critical"} else "Confirm the full domain through a separate trusted channel before entering information." if tier == "Medium" else "No strong URL warning was found. This is not a guarantee of safety."
+    result = {
+        "risk_score": score,
+        "risk_tier": tier,
+        "risk_level": level,
+        "category": "Suspicious URL indicators" if findings else "No obvious URL warning indicators",
+        "findings": findings,
+        "explanation": " ".join(item["explanation"] for item in findings) if findings else "No obvious URL warning indicators were found in this offline check.",
+        "recommended_next_steps": [recommendation],
+        "analysis_mode": "Offline URL structure check · no network lookup",
+        "url": raw,
+        "hostname": host or None,
+        "certificate_checked": False,
+        "threat_feed_checked": False,
+    }
+    record_safety_event("url", result, user["id"])
+    return result
 
 @app.post("/api/upi/check")
-def check_upi(payload: UpiRequest):
+def check_upi(payload: UpiRequest, user: dict = Depends(require_user)):
     value = payload.value.strip()
     parsed = urlparse(value)
     params = parse_qs(parsed.query) if parsed.scheme == "upi" else {}
@@ -227,15 +364,26 @@ def check_upi(payload: UpiRequest):
         upi_id = value if "@" in value else None
 
     red_flags = []
+    if parsed.scheme == "upi" and parsed.netloc.lower() not in {"pay", ""}:
+        red_flags.append("Unexpected UPI URI action")
+    for key in ("pa", "pn", "am", "cu", "tn"):
+        if len(params.get(key, [])) > 1:
+            red_flags.append(f"Duplicate {key} payment parameter")
     try:
         amount_value = float(amount) if amount is not None else payload.amount
     except ValueError:
         amount_value = payload.amount
         red_flags.append("Amount could not be parsed from the payment URI")
+    if amount_value is not None and (not math.isfinite(amount_value) or amount_value <= 0):
+        amount_value = None
+        red_flags.append("Payment amount must be a positive finite number")
     score = 8
     if not upi_id:
         score += 15
         red_flags.append("UPI recipient could not be identified")
+    elif not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{1,254}@[a-zA-Z][a-zA-Z0-9]{1,62}", upi_id):
+        score += 22
+        red_flags.append("UPI ID format looks unusual")
     if payload.recipient_familiar is False:
         score += 18
         red_flags.append("Recipient is marked as unfamiliar")
@@ -254,60 +402,90 @@ def check_upi(payload: UpiRequest):
     score = min(score, 100)
     if score >= 65:
         level = "Dangerous"
-    elif score >= 25:
+    elif score >= 30:
         level = "Suspicious"
     else:
         level = "Safe"
 
+    risk_tier = "Critical" if score >= 85 else "High" if score >= 65 else "Medium" if score >= 30 else "Low"
+    findings = [{
+        "code": f"upi-indicator-{index + 1}",
+        "title": flag,
+        "explanation": "This is a structural or contextual warning only. It does not confirm that a recipient is fraudulent.",
+        "severity": "high" if "community" in flag.lower() or "duplicate" in flag.lower() else "medium",
+        "points": max(1, (score - 8) // max(1, len(red_flags))),
+    } for index, flag in enumerate(dict.fromkeys(red_flags))]
+
     result = {
         "recipient_name": name,
         "upi_id": upi_id,
-        "amount": amount if amount is not None else (str(payload.amount) if payload.amount is not None else None),
+        "amount": str(amount_value) if amount_value is not None else None,
         "recipient_familiar": payload.recipient_familiar,
         "community_reported": payload.community_reported,
         "risk_score": score,
         "risk_level": level,
+        "risk_tier": risk_tier,
+        "category": "UPI request indicators" if red_flags else "No obvious UPI warning indicators",
+        "findings": findings,
         "explanation": "Illustrative screen only. Rakshak cannot verify that a recipient is legitimate or freeze a real UPI transaction.",
         "red_flags": red_flags,
         "next_steps": ["Confirm the recipient through a trusted channel.", "Do not enter OTP or UPI PIN on a link.", "Cancel if the payment context is unexpected."],
+        "recommended_next_steps": ["Confirm the recipient through a trusted channel.", "Never share UPI PINs, OTPs, or passwords.", "Cancel if the payment context is unexpected."],
+        "analysis_mode": "Backend rule-based screen · no bank verification",
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     scans.insert(0, {"risk_score": score, "risk_level": level, "category": "UPI payment check", "timestamp": result["timestamp"]})
+    risk_tier = "Critical" if score >= 85 else "High" if score >= 65 else "Medium" if score >= 30 else "Low"
+    result["risk_tier"] = risk_tier
+    result["category"] = "UPI request indicators" if red_flags else "No obvious UPI warning indicators"
+    result["findings"] = [{
+        "code": f"upi-indicator-{index + 1}",
+        "title": flag,
+        "explanation": "This is a structural or contextual warning only. It does not confirm that a recipient is fraudulent.",
+        "severity": "high" if "community" in flag.lower() or "duplicate" in flag.lower() else "medium",
+        "points": max(1, (score - 8) // max(1, len(red_flags))),
+    } for index, flag in enumerate(red_flags)]
+    result["recommended_next_steps"] = result["next_steps"]
+    result["analysis_mode"] = "Backend rule-based screen · no bank verification"
+    record_safety_event("payment", result, user["id"])
     return result
 
+@app.get("/api/history")
+def get_history(limit: int = 100, user: dict = Depends(require_user)):
+    return {"events": list_safety_events(user["id"], limit)}
+
 @app.get("/api/family")
-def get_family():
+def get_family(user: dict = Depends(require_user)):
     return {"members": family_members}
 
 @app.get("/api/alerts")
-def get_alerts():
-    return {"alerts": alerts or [
-        {"id": "demo-1", "title": "Digital arrest message detected", "detail": "A suspicious call and payment threat was reported", "severity": "high", "time": "12 minutes ago", "reviewed": False},
-        {"id": "demo-2", "title": "Unknown UPI recipient", "detail": "Payment request requires family review", "severity": "medium", "time": "1 hour ago", "reviewed": False},
-    ]}
+def get_alerts(user: dict = Depends(require_user)):
+    events = list_safety_events(user["id"], 100)
+    return {"alerts": [event for event in events if event["event_type"] == "alert"]}
 
 @app.post("/api/alerts")
-def create_alert(payload: dict):
+def create_alert(payload: dict, user: dict = Depends(require_user)):
     alert = {"id": f"alert-{len(alerts)+1}", "time": datetime.now(timezone.utc).isoformat(), "reviewed": False, **payload}
     alerts.insert(0, alert)
+    record_safety_event("alert", {
+        "category": str(payload.get("title", "Family safety alert")),
+        "explanation": str(payload.get("detail", "A family safety alert was created.")),
+        "risk_score": 0,
+        "risk_level": "Safe",
+        "risk_tier": "Low",
+        "severity": str(payload.get("severity", "medium")),
+        "findings": [],
+    }, user["id"])
     return alert
 
 @app.get("/api/reports")
-def get_reports():
-    return {"reports": reports}
+def get_reports(user: dict = Depends(require_user)):
+    return {"reports": list_community_reports(user["id"])}
 
 @app.post("/api/reports")
-def create_report(payload: ReportRequest):
-    normalized = payload.value.strip().lower()
-    for report in reports:
-        if report["kind"] == payload.kind and report["value"] == normalized:
-            report["count"] += 1
-            report["updated_at"] = datetime.now(timezone.utc).isoformat()
-            return report
-    report = {"id": f"report-{len(reports)+1}", "kind": payload.kind, "value": normalized, "count": 1, "created_at": datetime.now(timezone.utc).isoformat()}
-    reports.insert(0, report)
-    return report
+def create_report(payload: ReportRequest, user: dict = Depends(require_user)):
+    return create_community_report(user["id"], payload.kind, payload.value)
 
 @app.get("/api/analytics")
-def analytics():
-    return {"total_scans": len(scans) or 18, "dangerous": 5, "suspicious": 7, "safe": 6, "scans": scans[:20], "reports": len(reports)}
+def analytics(user: dict = Depends(require_user)):
+    return {**get_analytics(user["id"]), "scans": list_safety_events(user["id"], 20), "reports": len(list_community_reports(user["id"]))}

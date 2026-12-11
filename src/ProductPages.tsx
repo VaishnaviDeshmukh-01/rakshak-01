@@ -1,27 +1,25 @@
 import { useEffect, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { Activity, AlertTriangle, ArrowRight, Bell, Check, ChevronRight, CreditCard, ExternalLink, LockKeyhole, MessageSquare, ShieldAlert, ShieldCheck, Siren, Users, X } from 'lucide-react'
-import { addDemoActivity, getDemoActivity, subscribeDemoActivity, updateDemoActivity, type ActivityRecord } from './demoStore'
-import { analyzeMessage, checkPayment, type PaymentInput, type PaymentResult, type ScanResult } from './safety'
+import { addDemoActivity, updateDemoActivity, type ActivityRecord } from './demoStore'
+import { useSafetyActivity } from './useSafetyActivity'
+import { analyzeMessage, analyzeUrl, checkPayment, type PaymentInput, type PaymentResult, type RiskFinding, type ScanResult, type UrlResult } from './safety'
 
 const API_ORIGIN = import.meta.env.VITE_API_URL?.replace(/\/$/, '')
 
 async function postApi(path: string, body: object) {
   if (!API_ORIGIN) return null
+  const token = window.localStorage.getItem('rakshak-auth-token')
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (token) headers.Authorization = `Bearer ${token}`
   const response = await fetch(`${API_ORIGIN}/api${path}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify(body),
   })
   const data = await response.json().catch(() => null)
   if (!response.ok) throw new Error(data?.detail || 'Safety service unavailable')
   return data
-}
-
-function useActivity() {
-  const [activity, setActivity] = useState<ActivityRecord[]>(() => getDemoActivity())
-  useEffect(() => subscribeDemoActivity(() => setActivity(getDemoActivity())), [])
-  return activity
 }
 
 function Heading({ eyebrow, title, action }: { eyebrow: string; title: string; action?: React.ReactNode }) {
@@ -94,6 +92,8 @@ export function UpiSafetyPage() {
       detail: `${checked.risk_level} · illustrative score ${checked.risk_score}/100`,
       risk_level: checked.risk_level,
       risk_score: checked.risk_score,
+      findings: checked.findings.map(finding => finding.title),
+      explanation: checked.explanation,
     })
     setPauseActive(checked.risk_score >= 60)
     setRemaining(60)
@@ -103,14 +103,16 @@ export function UpiSafetyPage() {
   const notifyGuardian = async () => {
     const details = `A risky payment check scored ${result?.risk_score ?? 0}/100. Review with your family before proceeding.`
     addDemoActivity({ kind: 'alert', title: 'Payment safety pause requested', detail: details, severity: 'high' })
-    await postApi('/alerts', { title: 'Payment safety pause requested', detail: details, severity: 'high' }).catch(() => null)
+    const savedToAccount = await postApi('/alerts', { title: 'Payment safety pause requested', detail: details, severity: 'high' }).then(Boolean).catch(() => false)
     setGuardianNotified(true)
-    setPauseMessage(API_ORIGIN ? 'Guardian alert sent to the configured demo API and saved on this device.' : 'Guardian alert saved in this browser only (demo mode).')
+    setPauseMessage(savedToAccount ? 'Guardian alert saved to your authenticated account.' : 'Guardian alert saved in this browser only; server delivery was not confirmed.')
   }
 
-  const stopPayment = () => {
+  const stopPayment = async () => {
     setPauseActive(false)
-    addDemoActivity({ kind: 'alert', title: 'Simulated payment stopped', detail: 'The Rakshak safety simulation was cancelled. No real payment was sent.', severity: 'medium' })
+    const details = 'The Rakshak safety simulation was cancelled. No real payment was sent.'
+    addDemoActivity({ kind: 'alert', title: 'Simulated payment stopped', detail: details, severity: 'medium' })
+    await postApi('/alerts', { title: 'Simulated payment stopped', detail: details, severity: 'medium' }).catch(() => null)
     setPauseMessage('Stopped in the Rakshak simulation. No real payment was sent or blocked.')
   }
 
@@ -151,18 +153,18 @@ export function UpiSafetyPage() {
       <section className="panel payment-result" aria-live="polite">
         <div className="panel-heading"><div><span className="section-kicker">ILLUSTRATIVE SCREENING</span><h2>Payment review</h2></div><span className="demo-tag">{mode}</span></div>
         {pauseActive && result ? <div className="safety-pause" role="alert">
-          <div className="pause-score"><span>{result.risk_score}</span><small>risk / 100</small></div>
+          <div className="pause-score"><span>{result.risk_score}</span><small>{result.risk_tier} · /100</small></div>
           <div className="pause-timer" style={{ background: `conic-gradient(#42d7b1 ${progress}%, #294556 ${progress}% 100%)` }}><div><strong>{String(remaining).padStart(2, '0')}</strong><small>seconds</small></div></div>
           <span className="pause-label">60-SECOND SAFETY PAUSE</span>
           <h3>Stop and verify before sending</h3>
-          <p>{result.red_flags.join(' · ') || 'This check found risk indicators.'}</p>
+          <div className="payment-pause-findings">{result.findings.map(finding => <FindingCard finding={finding} key={finding.code} />)}{result.findings.length === 0 && <p>No strong indicators were detected. Absence of indicators is not proof of safety.</p>}</div>
           <p className="simulation-note">This is a simulation. Rakshak cannot intercept or freeze a real UPI payment.</p>
-          <div className="pause-actions"><button className="danger-btn" onClick={stopPayment}><X size={15} /> Stop this payment</button><button className="primary-btn" disabled={guardianNotified} onClick={() => void notifyGuardian()}><Bell size={15} /> {guardianNotified ? 'Guardian notified' : 'Notify my guardian'}</button></div>
+          <div className="pause-actions"><button className="danger-btn" onClick={() => void stopPayment()}><X size={15} /> Stop this payment</button><button className="primary-btn" disabled={guardianNotified} onClick={() => void notifyGuardian()}><Bell size={15} /> {guardianNotified ? 'Guardian notified' : 'Notify my guardian'}</button></div>
           {pauseMessage && <div className="success-state" role="status">{pauseMessage}</div>}
         </div> : result ? <div className="payment-summary">
-          <div className={`risk-score ${result.risk_level.toLowerCase()}`}><div><strong>{result.risk_score}</strong><span>/100</span></div><small>{result.risk_level} · illustrative</small></div>
+          <div className={`risk-score ${result.risk_level.toLowerCase()}`}><div><strong>{result.risk_score}</strong><span>/100</span></div><small>{result.risk_tier} · {result.risk_level}</small></div>
           <dl><div><dt>Recipient</dt><dd>{result.recipient_name || recipientName || 'Not identified'}</dd></div><div><dt>UPI ID</dt><dd>{result.upi_id || 'Not identified'}</dd></div><div><dt>Amount</dt><dd>{result.amount ? `₹${result.amount}` : 'Not entered'}</dd></div></dl>
-          <ul>{result.red_flags.length ? result.red_flags.map(flag => <li key={flag}>{flag}</li>) : <li>No obvious warning signal was found. This is not a safety guarantee.</li>}</ul>
+          <div className="payment-result-findings">{result.findings.map(finding => <FindingCard finding={finding} key={finding.code} />)}{result.findings.length === 0 && <p>No obvious warning signal was found. This is not a safety guarantee.</p>}</div>
           <p>{result.explanation}</p>
           {pauseMessage && <div className="success-state" role="status">{pauseMessage}</div>}
         </div> : <div className="empty-result"><CreditCard /><h3>Review before you pay</h3><p>Enter payment details or choose a demo scenario. Rakshak will not ask for your PIN or OTP.</p></div>}
@@ -172,7 +174,8 @@ export function UpiSafetyPage() {
 }
 
 export function GuardianPage() {
-  const activity = useActivity()
+  const activity = useSafetyActivity()
+  const accountApiActive = Boolean(API_ORIGIN && window.localStorage.getItem('rakshak-auth-token'))
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const alerts = activity.filter(item => item.kind === 'alert' && !item.dismissed)
   const relatedActivity = activity.filter(item => item.kind === 'scan' || item.kind === 'payment').slice(0, 4)
@@ -180,9 +183,9 @@ export function GuardianPage() {
   const dismiss = (item: ActivityRecord) => updateDemoActivity(item.id, { dismissed: true })
 
   return <>
-    <Heading eyebrow="FAMILY GUARDIAN · BROWSER-LOCAL DEMO" title="Guardian protection" />
+    <Heading eyebrow={accountApiActive ? 'FAMILY GUARDIAN · ACCOUNT-SCOPED' : 'FAMILY GUARDIAN · BROWSER-LOCAL DEMO'} title="Guardian protection" />
     <section className="guardian-overview"><div className="guardian-person"><div className="member-avatar">AS</div><div><strong>Parent profile</strong><small>Demo profile · same browser</small></div><span className="member-status"><span /> Connected locally</span></div><div className="guardian-person"><div className="member-avatar">MS</div><div><strong>Guardian profile</strong><small>Demo profile · same browser</small></div><span className="member-status"><span /> Connected locally</span></div></section>
-    <section className="panel guardian-alerts"><div className="panel-heading"><div><span className="section-kicker">NOT REALTIME · THIS DEVICE ONLY</span><h2>Family alerts</h2></div><span className="count-badge">{alerts.length}</span></div>
+    <section className="panel guardian-alerts"><div className="panel-heading"><div><span className="section-kicker">NOT REALTIME · {accountApiActive ? 'ACCOUNT HISTORY' : 'THIS DEVICE ONLY'}</span><h2>Family alerts</h2></div><span className="count-badge">{alerts.length}</span></div>
       {alerts.map(item => <article className="guardian-alert" key={item.id}><span className={`severity ${item.severity || 'medium'}`}>{item.severity || 'medium'}</span><div className="guardian-alert-copy"><h3>{item.title}</h3><p>{item.detail}</p><small>{new Date(item.timestamp).toLocaleString()}</small>{item.reviewed && <span className="reviewed-label"><Check size={13} /> Reviewed</span>}{selectedId === item.id && <p className="alert-expanded">This local demo alert was created by a safety action in this browser. It does not notify a real person unless a backend integration is configured.</p>}</div><div className="alert-controls"><button className="secondary-btn" onClick={() => setSelectedId(selectedId === item.id ? null : item.id)}>{selectedId === item.id ? 'Hide details' : 'Details'}</button><button className="secondary-btn" onClick={() => markReviewed(item)} disabled={item.reviewed}>Mark reviewed</button><button className="text-btn" onClick={() => dismiss(item)} aria-label={`Dismiss ${item.title}`}><X size={15} /> Dismiss</button></div></article>)}
       {alerts.length === 0 && <div className="empty-dashboard"><Bell size={22} /><strong>No active family alerts</strong><span>When a demo safety pause sends an alert, it will appear here on this device.</span></div>}
     </section>
@@ -197,27 +200,34 @@ export function DigitalArrestPage() {
   const [message, setMessage] = useState('')
   const [analysis, setAnalysis] = useState<ScanResult | null>(null)
   const [alertCreated, setAlertCreated] = useState(false)
+  const [alertStatus, setAlertStatus] = useState('')
   const checkSituation = () => {
     setAlertCreated(false)
     setAnalysis(analyzeMessage(message))
   }
-  const alertGuardian = () => {
+  const alertGuardian = async () => {
     if (!analysis) return
-    addDemoActivity({ kind: 'alert', title: 'Digital arrest safety check requested', detail: `${analysis.risk_level} · family should review the situation`, severity: 'high' })
-    void postApi('/alerts', { title: 'Digital arrest safety check requested', detail: `${analysis.risk_level} · family review requested`, severity: 'high' }).catch(() => null)
+    const detail = `${analysis.risk_level} · family should review the situation`
+    addDemoActivity({ kind: 'alert', title: 'Digital arrest safety check requested', detail, severity: 'high' })
+    const token = window.localStorage.getItem('rakshak-auth-token')
+    const savedToAccount = API_ORIGIN && token
+      ? await postApi('/alerts', { title: 'Digital arrest safety check requested', detail, severity: 'high' }).then(Boolean).catch(() => false)
+      : false
     setAlertCreated(true)
+    setAlertStatus(savedToAccount ? 'Saved to your authenticated account.' : 'Saved in this browser only; server delivery was not confirmed.')
   }
   return <>
     <Heading eyebrow="EMERGENCY SAFETY · DEMO MODE" title="Someone Claims You’re Under Investigation? Stop and Verify." />
     <section className="arrest-banner"><div className="arrest-icon"><Siren /></div><div><span>TAKE A BREATH. YOU DO NOT HAVE TO ACT ALONE.</span><h2>Do not transfer money under threats.</h2><p>Real authorities do not demand money through video calls.</p></div></section>
     <div className="digital-arrest-grid"><section className="panel arrest-checker"><span className="section-kicker">INTERACTIVE SITUATION CHECKER</span><h2>What did they tell you?</h2><p>Paste a message or describe the call. Rakshak will screen the words for common pressure tactics.</p><textarea value={message} onChange={event => setMessage(event.target.value)} placeholder="Example: A caller said they were CBI and demanded money to avoid arrest…" aria-label="Describe the suspicious message or call" /><div className="situation-examples"><button onClick={() => setMessage('CBI police says I am under investigation. Stay on video call, do not tell family, and transfer money immediately.')}>Use a sample threat</button><button onClick={() => setMessage('A police officer called to confirm a public meeting time.')}>Use a normal sample</button></div><button className="primary-btn" disabled={!message.trim()} onClick={checkSituation}>Check this situation <ShieldCheck size={16} /></button>
-      {analysis && <div className="situation-result"><div className={`risk-score ${analysis.risk_level.toLowerCase()}`}><div><strong>{analysis.risk_score}</strong><span>/100</span></div><small>{analysis.risk_level}</small></div><h3>{analysis.category}</h3><p>{analysis.explanation}</p><ul>{analysis.red_flags.map(flag => <li key={flag}>{flag}</li>)}</ul><button className="secondary-btn" onClick={alertGuardian} disabled={alertCreated}><Bell size={15} /> {alertCreated ? 'Guardian alert saved' : 'Notify my guardian'}</button>{alertCreated && <p className="local-disclaimer">Saved in this browser only. Realtime family delivery is not configured.</p>}</div>}
+      {analysis && <div className="situation-result"><div className={`risk-score ${analysis.risk_level.toLowerCase()}`}><div><strong>{analysis.risk_score}</strong><span>/100</span></div><small>{analysis.risk_tier}</small></div><h3>{analysis.category}</h3><p>{analysis.explanation}</p><ul>{analysis.findings.map(finding => <li key={finding.code}>{finding.title}: {finding.explanation}</li>)}</ul><button className="secondary-btn" onClick={() => void alertGuardian()} disabled={alertCreated}><Bell size={15} /> {alertCreated ? 'Guardian alert saved' : 'Notify my guardian'}</button>{alertCreated && <p className="local-disclaimer">{alertStatus}</p>}</div>}
     </section><section className="panel arrest-guidance"><span className="section-kicker">IF YOU FEEL PRESSURED</span><h2>Six safe next steps</h2>{['Do not transfer money.', 'Never share OTPs or UPI PINs.', 'End suspicious calls.', 'Contact a trusted family member.', 'Verify claims through official channels.', 'Report cyber financial fraud through official Indian channels.'].map((step, index) => <div className="check-row safe" key={step}><span className="step-num">{index + 1}</span><span>{step}</span></div>)}<a className="official-link" href="https://cybercrime.gov.in/" target="_blank" rel="noreferrer">India cybercrime reporting portal <ExternalLink size={14} /></a><a className="official-link" href="tel:1930">Call 1930 to report financial cyber fraud</a></section></div>
   </>
 }
 
 export function CommunityPage() {
-  const activity = useActivity()
+  const activity = useSafetyActivity()
+  const accountApiActive = Boolean(API_ORIGIN && window.localStorage.getItem('rakshak-auth-token'))
   const [kind, setKind] = useState<'upi' | 'phone' | 'url'>('upi')
   const [value, setValue] = useState('')
   const [busy, setBusy] = useState(false)
@@ -232,19 +242,21 @@ export function CommunityPage() {
     setBusy(true)
     setMessage('')
     try {
-      await postApi('/reports', { kind, value: normalized }).catch(() => null)
+      const savedReport = accountApiActive ? await postApi('/reports', { kind, value: normalized }) : null
       const duplicate = reports.some(item => item.detail.toLowerCase() === `${kind}: ${normalized}`.toLowerCase())
-      if (!duplicate) addDemoActivity({ kind: 'report', title: 'Community indicator report', detail: `${kind}: ${normalized}` })
+      if (!accountApiActive && !duplicate) addDemoActivity({ kind: 'report', title: 'Community indicator report', detail: `${kind}: ${normalized}` })
       setValue('')
-      setMessage(duplicate ? 'This indicator is already recorded in this browser.' : 'Demo report saved locally. It is not shared with a community feed.')
+      setMessage(accountApiActive ? `Private report saved to your account (${savedReport.count} report(s)). It is not shared as a public threat feed.` : duplicate ? 'This indicator is already recorded in this browser.' : 'Demo report saved locally. It is not shared with a community feed.')
+    } catch {
+      setMessage('Report was not saved. Sign in again or use the local demo without configuring the API.')
     } finally {
       setBusy(false)
     }
   }
   return <>
-    <Heading eyebrow="THREAT INTELLIGENCE · LOCAL DEMO" title="Community reports" />
-    <div className="community-layout"><section className="panel"><h2>Report a suspicious indicator</h2><p className="local-disclaimer">No shared community service is configured. Reports made here stay in this browser and are not represented as global warnings.</p><div className="segmented"><button className={kind === 'upi' ? 'active' : ''} onClick={() => setKind('upi')}>UPI ID</button><button className={kind === 'phone' ? 'active' : ''} onClick={() => setKind('phone')}>Phone</button><button className={kind === 'url' ? 'active' : ''} onClick={() => setKind('url')}>URL</button></div><label htmlFor="community-value">Indicator</label><input id="community-value" value={value} onChange={event => setValue(event.target.value)} placeholder={kind === 'upi' ? 'merchant@bank' : kind === 'phone' ? '+91 98XXXXXX00' : 'https://example.com'} /><button className="primary-btn full" disabled={busy || !value.trim()} onClick={() => void submitReport()}>{busy ? 'Saving…' : 'Save local demo report'}</button>{message && <div className="success-state" role="status">{message}</div>}</section>
-      <section className="panel"><div className="panel-heading"><div><span className="section-kicker">THIS BROWSER ONLY</span><h2>Recorded indicators</h2></div><span className="count-badge">{reports.length}</span></div>{reports.map(report => <div className="threat-row" key={report.id}><div className="threat-icon"><AlertTriangle size={16} /></div><div><strong>{report.detail}</strong><small>Local demo report · {new Date(report.timestamp).toLocaleString()}</small></div></div>)}{reports.length === 0 && <div className="empty-dashboard"><ShieldCheck size={22} /><strong>No reports recorded here</strong><span>There is no global threat feed connected to this demo.</span></div>}</section></div>
+    <Heading eyebrow={accountApiActive ? 'PRIVATE ACCOUNT REPORTS' : 'THREAT INTELLIGENCE · LOCAL DEMO'} title="Community reports" />
+    <div className="community-layout"><section className="panel"><h2>Report a suspicious indicator</h2><p className="local-disclaimer">Reports are private to your account or this browser. Rakshak does not publish or claim a shared community threat feed.</p><div className="segmented"><button className={kind === 'upi' ? 'active' : ''} onClick={() => setKind('upi')}>UPI ID</button><button className={kind === 'phone' ? 'active' : ''} onClick={() => setKind('phone')}>Phone</button><button className={kind === 'url' ? 'active' : ''} onClick={() => setKind('url')}>URL</button></div><label htmlFor="community-value">Indicator</label><input id="community-value" value={value} onChange={event => setValue(event.target.value)} placeholder={kind === 'upi' ? 'merchant@bank' : kind === 'phone' ? '+91 98XXXXXX00' : 'https://example.com'} /><button className="primary-btn full" disabled={busy || !value.trim()} onClick={() => void submitReport()}>{busy ? 'Saving…' : accountApiActive ? 'Save private report' : 'Save local demo report'}</button>{message && <div className="success-state" role="status">{message}</div>}</section>
+      <section className="panel"><div className="panel-heading"><div><span className="section-kicker">{accountApiActive ? 'PRIVATE ACCOUNT DATA' : 'THIS BROWSER ONLY'}</span><h2>Recorded indicators</h2></div><span className="count-badge">{reports.length}</span></div>{reports.map(report => <div className="threat-row" key={report.id}><div className="threat-icon"><AlertTriangle size={16} /></div><div><strong>{report.detail}</strong><small>{accountApiActive ? 'Private account report' : 'Local demo report'} · {new Date(report.timestamp).toLocaleString()}</small></div></div>)}{reports.length === 0 && <div className="empty-dashboard"><ShieldCheck size={22} /><strong>No reports recorded here</strong><span>There is no global threat feed connected to this demo.</span></div>}</section></div>
   </>
 }
 
@@ -273,7 +285,7 @@ export function GuidedDemoPage() {
   const runScenario = () => {
     const analysis = analyzeMessage(scenario.message)
     setResult(analysis)
-    addDemoActivity({ kind: 'scan', title: analysis.category, detail: `${analysis.risk_level} · ${analysis.risk_score}/100 · Guided demo`, risk_level: analysis.risk_level, risk_score: analysis.risk_score })
+    addDemoActivity({ kind: 'scan', title: analysis.category, detail: `${analysis.risk_tier} · ${analysis.risk_score}/100 · Guided demo`, risk_level: analysis.risk_level, risk_score: analysis.risk_score, findings: analysis.findings.map(finding => finding.title), explanation: analysis.explanation })
   }
   const continueToPayment = () => navigate('/upi', { state: scenario.payment })
 
@@ -289,8 +301,8 @@ export function GuidedDemoPage() {
 export function LandingPage() {
   const navigate = useNavigate()
   return <main className="landing-page">
-    <header className="landing-nav"><a className="landing-brand" href="/" onClick={event => { event.preventDefault(); navigate('/') }}><span className="brand-mark"><ShieldCheck size={19} /></span>Rakshak</a><nav aria-label="Main"><a href="#protection">Protection</a><a href="#how-it-works">How it works</a><a href="#family-guardian">Family shield</a></nav><button className="landing-nav-action" onClick={() => navigate('/dashboard')}>Open dashboard <ChevronRight size={15} /></button></header>
-    <section className="landing-hero-product"><div className="hero-copy"><span className="landing-kicker">FAMILY CYBER SAFETY SHIELD</span><h1>Protect Your Family From Digital Scams Before It’s Too Late.</h1><p>Rakshak detects suspicious messages, warns against risky payments, and connects families through intelligent cyber safety alerts.</p><div className="landing-actions"><button className="primary-btn" onClick={() => navigate('/dashboard')}>Explore Protection <ArrowRight size={16} /></button><button className="secondary-btn" onClick={() => navigate('/demo')}>Try Live Demo</button></div><small><LockKeyhole size={13} /> Clear guidance. No financial credentials collected.</small></div>
+    <header className="landing-nav"><a className="landing-brand" href="/" onClick={event => { event.preventDefault(); navigate('/') }}><span className="brand-mark"><ShieldCheck size={19} /></span>Rakshak</a><nav aria-label="Main"><a href="#protection">Protection</a><a href="#how-it-works">How it works</a><a href="#family-guardian">Family shield</a></nav><div className="landing-account-actions"><button className="landing-signin" onClick={() => navigate('/login')}>Sign in</button><button className="landing-nav-action" onClick={() => navigate('/dashboard')}>Open dashboard <ChevronRight size={15} /></button></div></header>
+    <section className="landing-hero-product"><div className="hero-copy"><span className="landing-kicker">YOUR DIGITAL PAYMENT SAFETY SHIELD</span><h1>Protect Your Family From Digital Scams Before It’s Too Late.</h1><p>Rakshak detects suspicious messages, warns against risky payments, and connects families through intelligent cyber safety alerts.</p><strong className="product-tagline">Think Before You Click. Verify Before You Pay.</strong><div className="landing-actions"><button className="primary-btn" onClick={() => navigate('/dashboard')}>Explore Protection <ArrowRight size={16} /></button><button className="secondary-btn" onClick={() => navigate('/demo')}>Try Live Demo</button></div><small><LockKeyhole size={13} /> Clear guidance. No financial credentials collected.</small></div>
       <div className="product-preview" aria-label="Rakshak dashboard preview"><div className="preview-top"><span><i /> RAKSHAK SHIELD</span><span>FAMILY OVERVIEW · DEMO</span></div><div className="preview-status"><span className="preview-shield"><ShieldCheck size={23} /></span><div><small>Protection state</small><strong>Ready to review</strong></div><span className="preview-demo">SAMPLE DATA</span></div><div className="preview-flow"><div className="preview-message"><span>INCOMING MESSAGE</span><p>“Your account will be blocked. Verify KYC now.”</p><div className="preview-risk"><strong>84</strong><span>HIGH RISK</span></div></div><div className="preview-alert"><ShieldAlert size={18} /><div><strong>Pause before payment</strong><small>Verify with someone you trust.</small></div></div><div className="preview-guardian"><span className="member-avatar">MS</span><div><strong>Guardian alert ready</strong><small>Demo notification · local to device</small></div><Check size={16} /></div></div></div>
     </section>
     <section className="landing-features" id="protection"><div className="landing-section-heading"><span>THREE LAYERS OF FAMILY PROTECTION</span><h2>Make the risky moment easier to recognize.</h2></div><div className="feature-row"><article><span><MessageSquare /></span><h3>Understand the message</h3><p>Spot pressure, impersonation, suspicious links, and requests for codes before acting.</p><button onClick={() => navigate('/scanner')}>Open scam scanner <ArrowRight size={14} /></button></article><article><span><CreditCard /></span><h3>Pause a risky payment</h3><p>Review recipient details and take a 60-second pause in the Rakshak safety simulation.</p><button onClick={() => navigate('/upi')}>Check a payment <ArrowRight size={14} /></button></article><article><span><Users /></span><h3>Bring in family</h3><p>Save a local demo alert for a trusted guardian to review on this device.</p><button onClick={() => navigate('/guardian')}>Open guardian view <ArrowRight size={14} /></button></article></div></section>
@@ -298,20 +310,150 @@ export function LandingPage() {
     <section className="protection-pair" id="family-guardian"><article className="protection-panel arrest-protection"><span><Siren size={19} /> DIGITAL ARREST MODE</span><h2>Someone Claims You’re Under Investigation? Stop and Verify.</h2><p>Real authorities do not demand money through video calls. End suspicious calls, contact someone you trust, and verify through official channels.</p><button className="secondary-btn" onClick={() => navigate('/arrest')}>Open safety mode <ArrowRight size={15} /></button></article><article className="protection-panel family-protection"><span><Bell size={18} /> FAMILY GUARDIAN</span><h2>Make it easier to ask for a second opinion.</h2><p>Rakshak puts a clear, reviewable safety alert into the family demo flow. Realtime delivery requires a configured backend.</p><button className="secondary-btn" onClick={() => navigate('/guardian')}>View guardian alerts <ArrowRight size={15} /></button></article></section>
     <section className="different-section"><span>BUILT FOR THE MOMENT THAT MATTERS</span><p>Rakshak explains why something looks risky and what to do next. It is a screening aid, not a guarantee, a payment blocker, or a substitute for official verification.</p></section>
     <section className="landing-final"><div><span>START WITH A SAMPLE SCENARIO</span><h2>Try the whole safety flow, step by step.</h2></div><button className="primary-btn" onClick={() => navigate('/demo')}>Launch guided demo <ArrowRight size={16} /></button></section>
-    <footer className="landing-footer"><span>Rakshak · Family Cyber Safety Shield</span><span>Demo data is local to this browser. Never share your UPI PIN or OTP.</span></footer>
+    <footer className="landing-footer"><span>Rakshak · Digital Payment Safety Shield</span><nav aria-label="Legal and product links"><button onClick={() => navigate('/about')}>About</button><button onClick={() => navigate('/privacy')}>Privacy</button><button onClick={() => navigate('/emergency')}>Emergency help</button></nav><span>Demo activity stays in this browser. Never share your UPI PIN or OTP.</span></footer>
   </main>
 }
 
+export function UrlScannerPage() {
+  const [value, setValue] = useState('')
+  const [result, setResult] = useState<UrlResult | null>(null)
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(false)
+  const accountApiActive = Boolean(API_ORIGIN && window.localStorage.getItem('rakshak-auth-token'))
+  const demos = [
+    ['Lookalike login', 'https://paytm.com.verify-payment.example/account'],
+    ['Shortened HTTP link', 'http://bit.ly/claim-refund'],
+    ['Ordinary HTTPS', 'https://www.wikipedia.org/'],
+  ]
+  const check = async (input = value) => {
+    setError('')
+    setLoading(true)
+    let domain: string | null = null
+    try {
+      let checked: UrlResult
+      if (accountApiActive) {
+        checked = await postApi('/urls/check', { value: input }) as UrlResult
+      } else {
+        try {
+          const candidate = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(input) ? input : `https://${input}`)
+          const { getDomain } = await import('tldts')
+          domain = getDomain(candidate.hostname)
+        } catch {
+          setError('Public-suffix lookup unavailable. Showing URL structure findings only.')
+        }
+        checked = analyzeUrl(input, domain)
+      }
+      setResult(checked)
+      if (!accountApiActive) addDemoActivity({ kind: 'scan', title: checked.category, detail: `${checked.risk_tier} · ${checked.risk_score}/100 · URL structure`, risk_level: checked.risk_level, risk_score: checked.risk_score, findings: checked.findings.map(finding => finding.title), explanation: checked.explanation })
+    } catch {
+      setError('URL analysis service unavailable. No network lookup was performed.')
+    } finally {
+      setLoading(false)
+    }
+  }
+  const tierColor = result?.risk_tier.toLowerCase() || 'low'
+  return <>
+    <Heading eyebrow="PHISHING URL SCANNER · OFFLINE CHECK" title="Inspect a link before opening it" />
+    <div className="url-scanner-grid"><section className="panel url-input-panel"><p className="local-disclaimer">Rakshak parses the text only. It never opens the URL, checks a live reputation feed, or verifies a TLS certificate.</p><label htmlFor="url-check">Suspicious URL</label><input id="url-check" value={value} onChange={event => setValue(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') void check() }} placeholder="https://example.com/account" />{error && <div className="error-state" role="alert">{error}</div>}<button className="primary-btn full" disabled={loading || !value.trim()} onClick={() => void check()}>{loading ? 'Inspecting structure…' : 'Inspect URL structure'} <ShieldCheck size={16} /></button><div className="scenario-shortcuts"><span>Fictional demo links</span>{demos.map(([label, sample]) => <button key={label} disabled={loading} onClick={() => { setValue(sample); void check(sample) }}>{label}</button>)}</div></section>
+      <section className="panel url-result-panel" aria-live="polite"><div className="panel-heading"><div><span className="section-kicker">NO NETWORK LOOKUP</span><h2>Domain analysis</h2></div><span className="demo-tag">OFFLINE</span></div>{result ? <><div className={`url-score ${tierColor}`}><div><strong>{result.risk_score}</strong><span>/100</span></div><b>{result.risk_tier} risk</b></div><div className="domain-summary"><span>Hostname</span><strong>{result.hostname || 'Could not parse'}</strong></div><p>{result.explanation}</p><div className="finding-list">{result.findings.map(finding => <FindingCard finding={finding} key={finding.code} />)}{result.findings.length === 0 && <p>No obvious structural warning was detected. This does not prove a site is safe.</p>}</div><div className="url-limitations"><span>Certificate checked: No</span><span>Threat feed checked: No</span><span>URL opened: No</span></div><div className="next-steps"><h4>Recommended next step</h4>{result.recommended_next_steps.map(step => <div key={step}><ShieldCheck size={15} /><span>{step}</span></div>)}</div></> : <div className="empty-result"><ShieldCheck /><h3>Paste a link to inspect</h3><p>We will analyze visible URL structure only, without visiting it.</p></div>}</section></div>
+  </>
+}
+
+function FindingCard({ finding }: { finding: RiskFinding }) {
+  return <article className={`finding-card ${finding.severity}`}><div><strong>{finding.title}</strong><span>{finding.severity.toUpperCase()} · +{finding.points}</span></div><p>{finding.explanation}</p>{finding.evidence && <code>{finding.evidence}</code>}</article>
+}
+
+type AcademyLanguage = 'en' | 'hi' | 'mr'
+type Lesson = { title: string; body: string; example: string; question: string; answers: string[]; correct: number; rationale: string }
+const lessons: Record<AcademyLanguage, Lesson[]> = {
+  en: [
+    { title: 'UPI payment safety', body: 'Check the recipient name and exact UPI ID inside your trusted payment app before approving.', example: 'A caller asks you to scan a QR code to receive a refund.', question: 'What should you do with an unexpected refund QR?', answers: ['Scan it to receive money', 'Verify with the company through its official app or number', 'Share your UPI PIN with support'], correct: 1, rationale: 'A QR payment can initiate a payment. Verify the refund independently; never share a PIN.' },
+    { title: 'Phishing links', body: 'Read the full hostname. Brand names in a subdomain do not prove a website belongs to that brand.', example: 'A message says your account will close unless you sign in through a shortened link.', question: 'What is the safer response?', answers: ['Open the link quickly', 'Open the official app or type the known address yourself', 'Forward the link to friends'], correct: 1, rationale: 'Use an independently found official app or address. Rakshak does not verify live domain reputation.' },
+    { title: 'OTP safety', body: 'A one-time code is a secret that can authorize access or a transaction.', example: 'A caller says they need your OTP to stop a payment.', question: 'Should you read out the code?', answers: ['Yes, if they know your name', 'No. End the call and contact the provider independently', 'Only share the first half'], correct: 1, rationale: 'Never share OTPs, even with someone claiming to be support or an authority.' },
+    { title: 'Fake customer care', body: 'Search results, social posts, and unsolicited callers can contain fake support numbers.', example: 'A support caller asks you to install a remote-control app.', question: 'What is the safe next step?', answers: ['Install it and let them help', 'Disconnect and call the number in the official app or card', 'Send a small test payment'], correct: 1, rationale: 'Remote access can expose your screen and financial activity. Use verified support channels.' },
+    { title: 'Investment scams', body: 'No investment return is guaranteed. Verify firms and advisers with the relevant regulator.', example: 'A group promises to double your money in one week.', question: 'What is a warning sign?', answers: ['Guaranteed high returns with pressure to deposit', 'A written risk disclosure', 'Taking time to compare options'], correct: 0, rationale: 'Guaranteed high returns and urgency are common investment-fraud indicators.' },
+    { title: 'Social engineering', body: 'Scammers use urgency, fear, secrecy, authority, and rewards to influence decisions.', example: 'A caller orders you not to tell family while they investigate you.', question: 'What helps break the pressure?', answers: ['Stay isolated on the call', 'Pause, end the call, and ask someone you trust', 'Transfer money to prove cooperation'], correct: 1, rationale: 'End the interaction and verify through independent official channels.' },
+  ],
+  hi: [
+    { title: 'UPI भुगतान सुरक्षा', body: 'भुगतान मंज़ूर करने से पहले अपने भरोसेमंद ऐप में प्राप्तकर्ता का नाम और UPI ID जांचें।', example: 'कोई कॉल करके रिफंड पाने के लिए QR स्कैन करने को कहता है।', question: 'अनजान रिफंड QR के साथ क्या करें?', answers: ['पैसे पाने के लिए स्कैन करें', 'आधिकारिक ऐप या नंबर से पुष्टि करें', 'UPI PIN बताएं'], correct: 1, rationale: 'QR से भुगतान शुरू हो सकता है। PIN कभी साझा न करें।' },
+    { title: 'फिशिंग लिंक', body: 'पूरा डोमेन ध्यान से पढ़ें। सबडोमेन में ब्रांड का नाम होने से साइट असली साबित नहीं होती।', example: 'छोटे लिंक से साइन इन न करने पर खाता बंद होने की धमकी।', question: 'सुरक्षित कदम क्या है?', answers: ['लिंक जल्दी खोलें', 'आधिकारिक ऐप या पता खुद खोलें', 'लिंक आगे भेजें'], correct: 1, rationale: 'पता स्वतंत्र रूप से खोजें; यह जांच लाइव डोमेन सत्यापन नहीं है।' },
+    { title: 'OTP सुरक्षा', body: 'OTP एक गोपनीय कोड है जो खाते या भुगतान को अधिकृत कर सकता है।', example: 'कॉलर भुगतान रोकने के लिए OTP मांगता है।', question: 'क्या OTP बताना चाहिए?', answers: ['हाँ, अगर नाम जानता हो', 'नहीं, कॉल बंद कर आधिकारिक नंबर पर संपर्क करें', 'आधा कोड बताएं'], correct: 1, rationale: 'OTP किसी को भी न बताएं।' },
+    { title: 'नकली ग्राहक सेवा', body: 'सर्च और सोशल पोस्ट में नकली हेल्पलाइन नंबर हो सकते हैं।', example: 'कॉलर रिमोट-कंट्रोल ऐप लगाने को कहता है।', question: 'क्या करें?', answers: ['ऐप लगाएं', 'कॉल बंद कर आधिकारिक ऐप/कार्ड से नंबर लें', 'छोटा भुगतान करें'], correct: 1, rationale: 'रिमोट एक्सेस आपकी स्क्रीन और वित्तीय गतिविधि दिखा सकता है।' },
+    { title: 'निवेश धोखाधड़ी', body: 'निवेश में लाभ की गारंटी नहीं होती। सलाहकार और संस्था की नियामक से जांच करें।', example: 'एक समूह एक सप्ताह में पैसा दोगुना करने का वादा करता है।', question: 'चेतावनी का संकेत क्या है?', answers: ['दबाव के साथ ऊँचे लाभ की गारंटी', 'जोखिम की जानकारी', 'तुलना करने का समय'], correct: 0, rationale: 'गारंटी और जल्दबाजी आम धोखाधड़ी संकेत हैं।' },
+    { title: 'सोशल इंजीनियरिंग', body: 'धोखेबाज़ डर, जल्दबाज़ी, गोपनीयता और इनाम का उपयोग करते हैं।', example: 'कॉलर परिवार को न बताने का आदेश देता है।', question: 'दबाव कैसे रोकें?', answers: ['कॉल पर अकेले रहें', 'कॉल बंद कर भरोसेमंद व्यक्ति से बात करें', 'सहयोग साबित करने को पैसे भेजें'], correct: 1, rationale: 'बातचीत रोकें और आधिकारिक माध्यम से पुष्टि करें।' },
+  ],
+  mr: [
+    { title: 'UPI पेमेंट सुरक्षितता', body: 'पेमेंट मंजूर करण्यापूर्वी विश्वासू अॅपमध्ये प्राप्तकर्त्याचे नाव आणि UPI ID तपासा.', example: 'रिफंड मिळवण्यासाठी अनोळखी व्यक्ती QR स्कॅन करायला सांगते.', question: 'अनोळखी रिफंड QR बद्दल काय कराल?', answers: ['पैसे मिळवण्यासाठी स्कॅन करा', 'अधिकृत अॅप किंवा क्रमांकावरून खात्री करा', 'UPI PIN सांगा'], correct: 1, rationale: 'QR मुळे पेमेंट सुरू होऊ शकते. PIN कधीही सांगू नका.' },
+    { title: 'फिशिंग लिंक', body: 'पूर्ण डोमेन वाचा. सबडोमेनमध्ये ब्रँडचे नाव असल्याने वेबसाइट खरी ठरत नाही.', example: 'लहान लिंकवर लॉगिन न केल्यास खाते बंद करण्याची धमकी.', question: 'सुरक्षित पर्याय कोणता?', answers: ['लिंक लगेच उघडा', 'अधिकृत अॅप किंवा पत्ता स्वतः उघडा', 'लिंक पुढे पाठवा'], correct: 1, rationale: 'अधिकृत पत्ता स्वतंत्रपणे शोधा; ही थेट प्रतिष्ठा तपासणी नाही.' },
+    { title: 'OTP सुरक्षितता', body: 'OTP हा गुप्त कोड आहे जो खाते किंवा व्यवहार मंजूर करू शकतो.', example: 'पेमेंट थांबवण्यासाठी कॉलर OTP मागतो.', question: 'OTP सांगावा का?', answers: ['नाव माहित असेल तर हो', 'नाही, कॉल बंद करून अधिकृत क्रमांकावर संपर्क करा', 'अर्धा कोड सांगा'], correct: 1, rationale: 'OTP कोणालाही सांगू नका.' },
+    { title: 'बनावट ग्राहक सेवा', body: 'शोध परिणाम आणि सोशल पोस्टमध्ये बनावट हेल्पलाइन क्रमांक असू शकतात.', example: 'कॉलर रिमोट-कंट्रोल अॅप बसवायला सांगतो.', question: 'सुरक्षित पाऊल कोणते?', answers: ['अॅप बसवा', 'कॉल बंद करून अधिकृत अॅप/कार्डवरील क्रमांक वापरा', 'लहान पेमेंट करा'], correct: 1, rationale: 'रिमोट प्रवेशामुळे स्क्रीन आणि आर्थिक माहिती उघड होऊ शकते.' },
+    { title: 'गुंतवणूक फसवणूक', body: 'गुंतवणुकीत नफ्याची हमी नसते. संबंधित नियामकाकडून संस्था तपासा.', example: 'एका गटाचे एका आठवड्यात पैसे दुप्पट करण्याचे आश्वासन.', question: 'धोक्याचा संकेत कोणता?', answers: ['दबावासह जास्त परताव्याची हमी', 'जोखमीची माहिती', 'तुलना करण्यासाठी वेळ'], correct: 0, rationale: 'हमी आणि घाई हे सामान्य फसवणूक संकेत आहेत.' },
+    { title: 'सोशल इंजिनिअरिंग', body: 'फसवणूक करणारे भीती, घाई, गुप्तता आणि बक्षीस यांचा वापर करतात.', example: 'कॉलर कुटुंबाला न सांगण्यास सांगतो.', question: 'दबाव कसा थांबवाल?', answers: ['कॉलवर एकटे राहा', 'कॉल बंद करून विश्वासू व्यक्तीशी बोला', 'सहकार्य सिद्ध करण्यासाठी पैसे पाठवा'], correct: 1, rationale: 'संवाद थांबवा आणि अधिकृत माध्यमातून खात्री करा.' },
+  ],
+}
+
+const ACADEMY_SCORE_KEY = 'rakshak-academy-score-v1'
+const ACADEMY_DONE_KEY = 'rakshak-academy-completed-v1'
+
+export function AcademyPage() {
+  const [language, setLanguage] = useState<AcademyLanguage>('en')
+  const [selected, setSelected] = useState(0)
+  const [answer, setAnswer] = useState<number | null>(null)
+  const [score, setScore] = useState(() => Number(window.localStorage.getItem(ACADEMY_SCORE_KEY) || '0'))
+  const [completed, setCompleted] = useState<string[]>(() => JSON.parse(window.localStorage.getItem(ACADEMY_DONE_KEY) || '[]') as string[])
+  const lesson = lessons[language][selected]
+  const selectLesson = (index: number) => { setSelected(index); setAnswer(null) }
+  const submitAnswer = () => {
+    if (answer === null || answer !== lesson.correct) return
+    const key = `${language}-${selected}`
+    if (completed.includes(key)) return
+    const nextCompleted = [...completed, key]
+    const nextScore = score + 1
+    setCompleted(nextCompleted)
+    setScore(nextScore)
+    window.localStorage.setItem(ACADEMY_DONE_KEY, JSON.stringify(nextCompleted))
+    window.localStorage.setItem(ACADEMY_SCORE_KEY, String(nextScore))
+  }
+  return <>
+    <Heading eyebrow="CYBER AWARENESS ACADEMY · DEVICE-LOCAL PROGRESS" title="Learn the signals. Practice the pause." action={<label className="language-select">Language<select value={language} onChange={event => { setLanguage(event.target.value as AcademyLanguage); setAnswer(null) }}><option value="en">English</option><option value="hi">हिन्दी</option><option value="mr">मराठी</option></select></label>} />
+    <div className="academy-layout"><nav className="panel lesson-list" aria-label="Learning topics">{lessons[language].map((item, index) => <button className={index === selected ? 'active' : ''} key={item.title} onClick={() => selectLesson(index)}><span>{String(index + 1).padStart(2, '0')}</span><strong>{item.title}</strong>{completed.includes(`${language}-${index}`) && <Check size={15} />}</button>)}</nav>
+      <section className="panel lesson-content"><div className="lesson-meta"><span className="section-kicker">MODULE {String(selected + 1).padStart(2, '0')}</span><span className="score-chip">{score} correct answers on this device</span></div><h2>{lesson.title}</h2><p>{lesson.body}</p><blockquote>{lesson.example}</blockquote><div className="quiz-panel"><span className="section-kicker">QUICK CHECK</span><h3>{lesson.question}</h3><div className="quiz-answers">{lesson.answers.map((option, index) => <button className={answer === index ? 'selected' : ''} key={option} onClick={() => setAnswer(index)}>{String.fromCharCode(65 + index)}. {option}</button>)}</div><button className="primary-btn" disabled={answer === null || (answer === lesson.correct && completed.includes(`${language}-${selected}`))} onClick={submitAnswer}>{completed.includes(`${language}-${selected}`) ? 'Completed' : 'Check answer'}</button>{answer !== null && <p className={answer === lesson.correct ? 'quiz-feedback correct' : 'quiz-feedback'} role="status">{answer === lesson.correct ? lesson.rationale : 'Not quite. Review the lesson, then try again.'}</p>}</div></section></div>
+  </>
+}
+
+export function EmergencyPage() {
+  const steps = [
+    ['Contact your bank immediately', 'Use the number in your official banking app or on your card. Ask about securing the account, card, and UPI access. Rakshak cannot freeze an account.'],
+    ['Report quickly in India', 'Call 1930 for cyber financial fraud and submit the details at the official National Cyber Crime Reporting Portal.'],
+    ['Preserve evidence', 'Save the message, phone number, screenshots, transaction reference/UTR, amount, time, and any payment-app complaint reference. Do not edit the originals.'],
+    ['Report inside the payment app', 'Open the transaction in your UPI app and use its official Help or Report a problem flow. Follow the bank or provider’s instructions.'],
+    ['Stop further contact', 'Do not send more money, share codes, install remote-access apps, or continue an intimidating call. Ask a trusted person to stay with you.'],
+  ]
+  return <>
+    <Heading eyebrow="EMERGENCY FRAUD ASSISTANT · GUIDANCE ONLY" title="Think a payment or account was targeted?" />
+    <section className="emergency-callout"><div><span>ACT QUICKLY, BUT USE OFFICIAL CHANNELS</span><h2>Contact your bank and report cyber financial fraud.</h2><p>Rakshak cannot reverse a payment, freeze an account, or file a report for you.</p></div><div className="emergency-actions"><a href="tel:1930">Call 1930</a><a href="https://cybercrime.gov.in/" target="_blank" rel="noreferrer">Open official reporting portal <ExternalLink size={14} /></a></div></section>
+    <section className="panel emergency-steps"><span className="section-kicker">WHAT TO DO NEXT</span>{steps.map(([title, detail], index) => <article key={title}><span>{index + 1}</span><div><h3>{title}</h3><p>{detail}</p></div></article>)}</section>
+    <p className="local-disclaimer">Use only contact information from your bank’s official app, card, or website typed manually. This page provides general guidance, not legal or financial advice.</p>
+  </>
+}
+
+export function ProductInfoPage({ type }: { type: 'about' | 'privacy' }) {
+  const isPrivacy = type === 'privacy'
+  return <><Heading eyebrow="RAKSHAK · TRANSPARENCY" title={isPrivacy ? 'Privacy and data use' : 'About Rakshak'} /><section className="panel info-page"><h2>{isPrivacy ? 'What this demo stores' : 'Think Before You Click. Verify Before You Pay.'}</h2>{isPrivacy ? <><p>When running without a configured API, scan summaries, risk scores, and demo alerts are stored in this browser’s local storage. Raw message text is not added to dashboard history by the current local flow.</p><p>Clearing this browser’s site data removes those local records. The demo has no account-level isolation, shared family sync, or cloud database.</p><p>If a backend URL is configured, request data is sent to that API. The current backend is not ready for sensitive production data; do not enter credentials, OTPs, UPI PINs, or banking passwords.</p></> : <><p>Rakshak is a digital safety education and screening demo for suspicious messages, URLs, and UPI payment requests.</p><p>Its offline rules explain patterns to check. A risk score is not confirmation that something is malicious or safe. Rakshak does not contact banks, verify payment recipients, inspect TLS certificates, use a live threat-intelligence feed, or block transactions.</p><p>For suspected financial fraud, use your bank’s official contact channels and India’s official cybercrime reporting service.</p></>}</section></>
+}
+
 export function HistoryPage() {
-  const activity = useActivity()
+  const activity = useSafetyActivity()
   const [filter, setFilter] = useState('All')
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const accountApiActive = Boolean(API_ORIGIN && window.localStorage.getItem('rakshak-auth-token'))
   const visible = activity.filter(item => filter === 'All' || item.risk_level === filter)
   const counts = (risk: string) => activity.filter(item => item.risk_level === risk).length
   return <>
-    <Heading eyebrow="LOCAL ACTIVITY · THIS DEVICE ONLY" title="History & risk distribution" />
+    <Heading eyebrow={accountApiActive ? 'PRIVATE ACCOUNT HISTORY · SQLITE' : 'LOCAL ACTIVITY · THIS DEVICE ONLY'} title="History & risk distribution" />
     <section className="history-stats"><article><span>Checks recorded</span><strong>{activity.length}</strong></article><article><span>Dangerous</span><strong className="red-text">{counts('Dangerous')}</strong></article><article><span>Suspicious</span><strong className="amber-text">{counts('Suspicious')}</strong></article><article><span>Safe</span><strong className="green-text">{counts('Safe')}</strong></article></section>
     <section className="panel"><div className="table-tools"><h2>Recorded activity</h2><select value={filter} onChange={event => setFilter(event.target.value)}><option>All</option><option>Safe</option><option>Suspicious</option><option>Dangerous</option></select></div>
-      {visible.length ? <div className="activity-table">{visible.map(item => <div className="activity-row" key={item.id}><time>{new Date(item.timestamp).toLocaleString()}</time><strong>{item.title}</strong><span>{item.kind}</span><span className={`risk-label ${(item.risk_level || 'Safe').toLowerCase()}`}>{item.risk_level || 'Alert'}</span><span>{item.risk_score === undefined ? '—' : `${item.risk_score}/100`}</span></div>)}</div> : <div className="empty-dashboard"><Activity size={22} /><strong>No matching activity yet</strong><span>Complete a guided scenario to create real local demo activity.</span></div>}
+      {visible.length ? <div className="activity-table">{visible.map(item => <div className="history-record" key={item.id}><button className="activity-row" aria-expanded={selectedId === item.id} onClick={() => setSelectedId(selectedId === item.id ? null : item.id)}><time>{new Date(item.timestamp).toLocaleString()}</time><strong>{item.title}</strong><span>{item.kind}</span><span className={`risk-label ${(item.risk_level || 'Safe').toLowerCase()}`}>{item.risk_level || 'Alert'}</span><span>{item.risk_score === undefined ? '—' : `${item.risk_score}/100`}</span></button>{selectedId === item.id && <div className="history-detail"><p>{item.explanation || item.detail}</p>{item.findings && item.findings.length > 0 && <ul>{item.findings.map(finding => <li key={finding}>{finding}</li>)}</ul>}</div>}</div>)}</div> : <div className="empty-dashboard"><Activity size={22} /><strong>No matching activity yet</strong><span>Complete a guided scenario to create local demo activity.</span></div>}
     </section>
   </>
 }

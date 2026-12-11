@@ -1,7 +1,19 @@
 from fastapi.testclient import TestClient
 from backend import app
+from uuid import uuid4
 
 client = TestClient(app)
+
+
+def auth_headers():
+    response = client.post('/api/auth/register', json={
+        'name': 'Test User',
+        'email': f'test-{uuid4().hex}@example.test',
+        'password': 'test-password-123',
+        'role': 'Parent',
+    })
+    assert response.status_code == 200
+    return {'Authorization': f"Bearer {response.json()['token']}"}
 
 
 def test_health():
@@ -12,7 +24,7 @@ def test_health():
 
 def test_digital_arrest_detection():
     text = 'CBI cyber police is arresting you. Stay on video call and transfer money immediately.'
-    response = client.post('/api/scans', json={'text': text, 'media_type': 'text'})
+    response = client.post('/api/scans', json={'text': text, 'media_type': 'text'}, headers=auth_headers())
     data = response.json()
     assert data['risk_level'] == 'Dangerous'
     assert data['risk_score'] >= 65
@@ -20,7 +32,7 @@ def test_digital_arrest_detection():
 
 
 def test_normal_payment_is_safe():
-    response = client.post('/api/upi/check', json={'value': 'upi://pay?pa=sharma.kirana@upi&pn=Sharma%20Kirana&am=450'})
+    response = client.post('/api/upi/check', json={'value': 'upi://pay?pa=sharma.kirana@upi&pn=Sharma%20Kirana&am=450'}, headers=auth_headers())
     data = response.json()
     assert data['risk_level'] == 'Safe'
     assert data['upi_id'] == 'sharma.kirana@upi'
@@ -28,17 +40,19 @@ def test_normal_payment_is_safe():
 
 
 def test_duplicate_report_is_counted_not_duplicated():
-    first = client.post('/api/reports', json={'kind': 'upi', 'value': 'duplicate@upi'})
-    second = client.post('/api/reports', json={'kind': 'upi', 'value': 'duplicate@upi'})
+    headers = auth_headers()
+    first = client.post('/api/reports', json={'kind': 'upi', 'value': 'duplicate@upi'}, headers=headers)
+    second = client.post('/api/reports', json={'kind': 'upi', 'value': 'duplicate@upi'}, headers=headers)
     assert first.status_code == 200
     assert second.status_code == 200
     assert second.json()['count'] == 2
 
 
 def test_registration_login_and_role():
+    email = f"asha-{uuid4().hex}@example.test"
     registration = client.post('/api/auth/register', json={
         'name': 'Asha Sharma',
-        'email': 'asha@example.com',
+        'email': email,
         'password': 'secure-demo-password',
         'role': 'Guardian',
     })
@@ -48,7 +62,7 @@ def test_registration_login_and_role():
     assert body['token']
 
     login = client.post('/api/auth/login', json={
-        'email': 'asha@example.com',
+        'email': email,
         'password': 'secure-demo-password',
         'role': 'Guardian',
     })
@@ -56,7 +70,7 @@ def test_registration_login_and_role():
 
 
 def test_family_invitation_is_pending():
-    response = client.post('/api/family/invitations', json={'name': 'guardian@example.com'})
+    response = client.post('/api/family/invitations', json={'name': 'guardian@example.com'}, headers=auth_headers())
     assert response.status_code == 200
     assert response.json()['status'] == 'Pending'
 
@@ -65,11 +79,11 @@ def test_fake_kyc_and_otp_patterns_are_flagged():
     kyc = client.post('/api/scans', json={
         'text': 'Your bank KYC will expire today. Update it now or your account will be blocked.',
         'media_type': 'text',
-    }).json()
+    }, headers=auth_headers()).json()
     otp = client.post('/api/scans', json={
         'text': 'Share your OTP with customer support to receive your refund.',
         'media_type': 'text',
-    }).json()
+    }, headers=auth_headers()).json()
     assert kyc['risk_level'] in {'Suspicious', 'Dangerous'}
     assert 'KYC or account-blocking pressure' in kyc['red_flags']
     assert 'Request to disclose a one-time code' in otp['red_flags']
@@ -79,7 +93,7 @@ def test_electricity_bill_link_flags_disconnect_and_payment_context():
     response = client.post('/api/scans', json={
         'text': 'Electricity bill overdue. Disconnect today unless you pay at https://electricity.example/pay',
         'media_type': 'text',
-    })
+    }, headers=auth_headers())
     data = response.json()
     assert data['risk_level'] == 'Dangerous'
     assert 'Threatened service disconnection' in data['red_flags']
@@ -91,7 +105,7 @@ def test_upi_check_uses_explicit_familiarity_and_community_inputs():
         'value': 'upi://pay?pa=unknown@upi&pn=Unknown&am=50000',
         'recipient_familiar': False,
         'community_reported': True,
-    })
+    }, headers=auth_headers())
     data = response.json()
     assert data['risk_level'] == 'Dangerous'
     assert data['community_reported'] is True
@@ -99,5 +113,85 @@ def test_upi_check_uses_explicit_familiarity_and_community_inputs():
 
 
 def test_unsupported_image_analysis_is_not_claimed():
-    response = client.post('/api/scans', json={'text': 'screenshot text', 'media_type': 'image'})
+    response = client.post('/api/scans', json={'text': 'screenshot text', 'media_type': 'image'}, headers=auth_headers())
     assert response.status_code == 422
+
+
+def test_scan_history_persists_summary_without_raw_message():
+    raw_message = 'Urgent transfer now; account verification marker-private-content'
+    headers = auth_headers()
+    scan = client.post('/api/scans', json={'text': raw_message, 'media_type': 'text'}, headers=headers)
+    history = client.get('/api/history', headers=headers).json()['events']
+    analytics = client.get('/api/analytics', headers=headers).json()
+
+    assert scan.status_code == 200
+    assert history[0]['event_type'] == 'message'
+    assert history[0]['risk_score'] == scan.json()['risk_score']
+    assert raw_message not in str(history)
+    assert analytics['total_scans'] == analytics['dangerous'] + analytics['suspicious'] + analytics['safe']
+
+
+def test_ordinary_word_containing_now_does_not_trigger_urgency():
+    response = client.post('/api/scans', json={
+        'text': 'I know how to pay this normal bill.',
+        'media_type': 'text',
+    }, headers=auth_headers())
+    data = response.json()
+    assert data['risk_level'] == 'Safe'
+    assert 'Urgent payment or transfer pressure' not in data['red_flags']
+
+
+def test_private_scan_route_rejects_anonymous_requests():
+    response = client.post('/api/scans', json={'text': 'ordinary test message', 'media_type': 'text'})
+    assert response.status_code == 401
+
+
+def test_persisted_history_is_scoped_to_authenticated_user():
+    first_user = auth_headers()
+    second_user = auth_headers()
+    client.post('/api/scans', json={
+        'text': 'Lottery prize winner pay a fee immediately',
+        'media_type': 'text',
+    }, headers=first_user)
+    client.post('/api/scans', json={
+        'text': 'I received a message about a public library schedule.',
+        'media_type': 'text',
+    }, headers=second_user)
+
+    first_history = client.get('/api/history', headers=first_user).json()['events']
+    second_history = client.get('/api/history', headers=second_user).json()['events']
+    assert first_history
+    assert second_history
+    assert {event['id'] for event in first_history}.isdisjoint({event['id'] for event in second_history})
+    assert all('owner_id' not in event for event in first_history + second_history)
+
+
+def test_community_reports_are_private_to_authenticated_user():
+    first_user = auth_headers()
+    second_user = auth_headers()
+    submitted = client.post('/api/reports', json={'kind': 'upi', 'value': 'sample@upi'}, headers=first_user)
+    first_reports = client.get('/api/reports', headers=first_user).json()['reports']
+    second_reports = client.get('/api/reports', headers=second_user).json()['reports']
+    assert submitted.status_code == 200
+    assert any(report['value'] == 'sample@upi' for report in first_reports)
+    assert all(report['value'] != 'sample@upi' for report in second_reports)
+
+
+def test_url_check_persists_findings_without_raw_url():
+    headers = auth_headers()
+    submitted_url = 'http://203.0.113.42/login?redirect=https://bank.example&otp=123456'
+    response = client.post('/api/urls/check', json={'value': submitted_url}, headers=headers)
+    history = client.get('/api/history', headers=headers).json()['events']
+    assert response.status_code == 200
+    assert response.json()['risk_tier'] in {'Medium', 'High', 'Critical'}
+    assert any(item['code'] == 'ip-host' for item in response.json()['findings'])
+    assert history[0]['event_type'] == 'url'
+    assert submitted_url not in str(history)
+
+
+def test_logout_revokes_session():
+    headers = auth_headers()
+    logout_response = client.post('/api/auth/logout', headers=headers)
+    history_response = client.get('/api/history', headers=headers)
+    assert logout_response.status_code == 200
+    assert history_response.status_code == 401

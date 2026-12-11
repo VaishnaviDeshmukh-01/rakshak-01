@@ -12,6 +12,7 @@ import { analyzeMessage, type ScanResult } from './safety'
 import { addDemoActivity, type ActivityRecord } from './demoStore'
 import { useSafetyActivity } from './useSafetyActivity'
 import { extractTextFromImage } from './ocr'
+import { signInWithSupabase, signOutSupabase, signUpWithSupabase, supabaseConfigured, userProfile } from './auth'
 import { AcademyPage, CommunityPage, DigitalArrestPage, EmergencyPage, GuardianPage, GuidedDemoPage, HistoryPage as ActivityHistoryPage, LandingPage, ProductInfoPage, UpiSafetyPage, UrlScannerPage } from './ProductPages'
 
 const API = import.meta.env.VITE_API_URL ? `${import.meta.env.VITE_API_URL.replace(/\/$/, '')}/api` : null
@@ -41,9 +42,10 @@ function Sidebar({ open, close }: { open: boolean; close: () => void }) {
   const navigate = useNavigate()
   const signOut = async () => {
     const token = window.localStorage.getItem('rakshak-auth-token')
-    if (API && token) {
+    if (API && token && !supabaseConfigured) {
       await fetch(`${API}/auth/logout`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } }).catch(() => undefined)
     }
+    await signOutSupabase().catch(() => undefined)
     window.localStorage.removeItem('rakshak-auth-token')
     window.localStorage.removeItem('rakshak-user')
     navigate('/')
@@ -260,7 +262,46 @@ function Threat({ value, type, reports }: { value:string;type:string;reports:str
 
 function HistoryPage() { const [scanType, setScanType] = useState('All'); const rows=[['11 Dec, 10:42','Digital arrest scam','Dangerous','90'],['11 Dec, 09:18','Electricity bill','Suspicious','72'],['10 Dec, 18:05','Kirana payment','Safe','12'],['10 Dec, 14:31','UPI payment check','Suspicious','68']] as const; return <><PageTitle eyebrow="ACTIVITY LOG" title="History & Analytics"/><section className="history-stats"><article><span>Total scans</span><strong>18</strong></article><article><span>Dangerous</span><strong className="red-text">5</strong></article><article><span>Suspicious</span><strong className="amber-text">7</strong></article><article><span>Safe</span><strong className="green-text">6</strong></article></section><section className="panel"><div className="table-tools"><h2>Recent activity</h2><select value={scanType} onChange={e=>setScanType(e.target.value)}><option>All</option><option>Safe</option><option>Suspicious</option><option>Dangerous</option></select></div><div className="table-wrap"><table><thead><tr><th>Time</th><th>Type</th><th>Risk</th><th>Score</th></tr></thead><tbody>{rows.filter(r=>scanType==='All'||r[2]===scanType).map(row=><tr key={row[0]}><td>{row[0]}</td><td>{row[1]}</td><td><span className={`risk-label ${row[2].toLowerCase()}`}>{row[2]}</span></td><td>{row[3]}</td></tr>)}</tbody></table></div></section></> }
 
-function Login({ initialMode = 'login' }: { initialMode?: 'login' | 'register' }) { const navigate=useNavigate(); const location=useLocation(); const [mode,setMode]=useState<'login'|'register'>(initialMode); const [name,setName]=useState(''); const [email,setEmail]=useState(''); const [password,setPassword]=useState(''); const [role,setRole]=useState<'Parent'|'Guardian'>('Parent'); const [error,setError]=useState(''); const submit=async()=>{setError(''); try {const response=await postJson(mode==='login'?'/auth/login':'/auth/register',{name,email,password,role}); window.localStorage.setItem('rakshak-auth-token',response.token); window.localStorage.setItem('rakshak-user',JSON.stringify(response.user)); const destination=(location.state as { from?: string } | null)?.from || '/dashboard'; navigate(destination,{replace:true})}catch(e){setError(e instanceof Error?e.message:'Authentication failed')}}; return <div className="login-wrap"><section className="login-card"><Brand/><h1>{mode==='login'? 'Welcome back':'Create your family shield'}</h1><p>{mode==='login'? 'Sign in to protect your family across devices.':'Create an account to save checks and connect guardians.'}</p>{!API&&<div className="local-disclaimer">Sign in requires the configured Rakshak service. Try the limited scanner from the landing page while developing.</div>}<div className="segmented"><button className={mode==='login'?'active':''} onClick={()=>setMode('login')}>Sign in</button><button className={mode==='register'?'active':''} onClick={()=>setMode('register')}>Create account</button></div>{error&&<div className="error-state">{error}</div>}<label>Email</label><input value={email} onChange={e=>setEmail(e.target.value)} placeholder="you@example.com"/> {mode==='register'&&<><label>Name</label><input value={name} onChange={e=>setName(e.target.value)} placeholder="Full name"/><label>Role</label><select value={role} onChange={e=>setRole(e.target.value as 'Parent'|'Guardian')}><option>Parent</option><option>Guardian</option></select></>}<label>Password</label><input type="password" value={password} onChange={e=>setPassword(e.target.value)} placeholder="Minimum 8 characters"/><button className="primary-btn full" disabled={!API||password.length<8||!email.trim()||(mode==='register'&&!name.trim())} onClick={()=>void submit()}>{mode==='login'? 'Sign in':'Create family shield'}</button><button className="text-btn center" onClick={()=>navigate('/demo')}>Try limited demo</button></section></div> }
+function Login({ initialMode = 'login' }: { initialMode?: 'login' | 'register' }) {
+  const navigate = useNavigate()
+  const location = useLocation()
+  const [mode, setMode] = useState<'login' | 'register'>(initialMode)
+  const [name, setName] = useState('')
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [role, setRole] = useState<'Parent' | 'Guardian'>('Parent')
+  const [error, setError] = useState('')
+  const usesSupabase = supabaseConfigured
+
+  const submit = async () => {
+    setError('')
+    try {
+      if (usesSupabase) {
+        const result = mode === 'login' ? await signInWithSupabase(email, password) : await signUpWithSupabase(email, password, name, role)
+        if (result.error) throw result.error
+        if (!result.data.session || !result.data.user) { setError('Account created. Check your email to confirm the account, then sign in.'); return }
+        const profile = userProfile(result.data.user)
+        let appToken = result.data.session.access_token
+        if (API) {
+          const exchange = await fetch(`${API}/auth/supabase`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ access_token: appToken }) })
+          const exchangeData = await exchange.json().catch(() => null)
+          if (!exchange.ok) throw new Error(exchangeData?.detail || 'Account service could not create an application session.')
+          appToken = exchangeData.token
+        }
+        window.localStorage.setItem('rakshak-auth-token', appToken)
+        window.localStorage.setItem('rakshak-user', JSON.stringify(profile))
+      } else {
+        const response = await postJson(mode === 'login' ? '/auth/login' : '/auth/register', { name, email, password, role })
+        window.localStorage.setItem('rakshak-auth-token', response.token)
+        window.localStorage.setItem('rakshak-user', JSON.stringify(response.user))
+      }
+      const destination = (location.state as { from?: string } | null)?.from || '/dashboard'
+      navigate(destination, { replace: true })
+    } catch (e) { setError(e instanceof Error ? e.message : 'Authentication failed') }
+  }
+
+  return <div className="login-wrap"><section className="login-card"><Brand /><h1>{mode === 'login' ? 'Welcome back' : 'Create your family shield'}</h1><p>{mode === 'login' ? 'Sign in to protect your family across devices.' : 'Create an account to save checks and connect guardians.'}</p>{!usesSupabase && !API && <div className="local-disclaimer">Account service is not configured for this deployment. Add Supabase Auth variables or a deployed API before signing in.</div>}<div className="segmented"><button className={mode === 'login' ? 'active' : ''} onClick={() => setMode('login')}>Sign in</button><button className={mode === 'register' ? 'active' : ''} onClick={() => setMode('register')}>Create account</button></div>{error && <div className="error-state">{error}</div>}<label>Email</label><input value={email} onChange={e => setEmail(e.target.value)} placeholder="you@example.com" autoComplete="email" />{mode === 'register' && <><label>Name</label><input value={name} onChange={e => setName(e.target.value)} placeholder="Full name" autoComplete="name" /><label>Role</label><select value={role} onChange={e => setRole(e.target.value as 'Parent' | 'Guardian')}><option>Parent</option><option>Guardian</option></select></>}<label>Password</label><input type="password" value={password} onChange={e => setPassword(e.target.value)} placeholder="Minimum 8 characters" autoComplete={mode === 'login' ? 'current-password' : 'new-password'} /><button className="primary-btn full" disabled={(!usesSupabase && !API) || password.length < 8 || !email.trim() || (mode === 'register' && !name.trim())} onClick={() => void submit()}>{mode === 'login' ? 'Sign in' : 'Create family shield'}</button><button className="text-btn center" onClick={() => navigate('/demo')}>Try limited demo</button></section></div>
+}
 
 function GuidedDemo() {
   const [scenario, setScenario] = useState('digital-arrest')

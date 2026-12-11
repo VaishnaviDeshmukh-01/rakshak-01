@@ -20,7 +20,17 @@ py -m pip install -r requirements.txt
 py -m uvicorn backend:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Open `http://localhost:5173`. To exercise authenticated API history locally, set `VITE_API_URL=http://127.0.0.1:8000` in the frontend environment and allow the frontend origin with `CORS_ORIGINS=http://localhost:5173` in the API environment. Without that URL, the browser uses the clearly labelled local demo.
+Open `http://localhost:5173`. For a real account flow, configure the Supabase variables below in the frontend and API environments. The existing FastAPI account flow remains available when only `VITE_API_URL` is configured.
+
+### Enable real authentication
+
+1. Create a Supabase project and enable Email/password under **Authentication → Providers**.
+2. For a frictionless first release, disable email confirmation while testing, or keep it enabled and configure the Supabase confirmation redirect to the Vercel origin.
+3. In Vercel, set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` to the Supabase project URL and public anon key. Also set `VITE_API_URL` to the deployed FastAPI origin.
+4. In Render, set `SUPABASE_URL` and `SUPABASE_ANON_KEY` to the same public project values, plus `CORS_ORIGINS=https://rakshak-01.vercel.app`.
+5. Redeploy both services. Sign-up stores the selected Parent/Guardian role in Supabase metadata, then exchanges the verified Supabase session for a Rakshak API session so account history and family links remain scoped.
+
+The anon key is safe for browser use when Supabase Row Level Security is configured. Never put a Supabase service-role key in Vercel or frontend variables.
 
 ## Manual hosting
 
@@ -39,7 +49,7 @@ The React frontend can be hosted on Vercel. The FastAPI backend must be hosted s
 
 1. In Vercel, choose **Add New → Project**, import the same GitHub repository, and select the project root.
 2. Keep the framework preset as **Vite**. Build command: `npm run build`. Output directory: `dist`.
-3. Add the environment variable `VITE_API_URL` with the backend origin only, e.g. `https://rakshak-api.onrender.com` (no `/api` suffix).
+3. Add `VITE_API_URL`, `VITE_SUPABASE_URL`, and `VITE_SUPABASE_ANON_KEY` as production environment variables. `VITE_API_URL` is the backend origin only, e.g. `https://rakshak-api.onrender.com` (no `/api` suffix).
 4. Deploy. The included `vercel.json` sends app routes back through `index.html` so direct navigation works.
 5. If Vercel assigns a different production domain, add that exact origin to Render's `CORS_ORIGINS` and redeploy the API.
 
@@ -66,6 +76,6 @@ py -m pytest -q
 
 When `VITE_API_URL` is unset, the frontend uses a transparent local rule-based screening demo and stores demo activity in this browser's local storage. This lets the guided message → payment pause → guardian alert scenario run without an API. That activity does not sync across devices. The URL scanner inspects URL structure only, never opens a link, and does not check TLS certificates or a live threat feed.
 
-Setting `VITE_API_URL` enables the FastAPI service, including token-authenticated, account-scoped history and private reports. Gemini and Supabase are not integrated in the current code; adding their keys will not enable those services. Rate limiting and external threat-intelligence checks are also not configured.
+Setting `VITE_API_URL` enables the FastAPI service, including token-authenticated, account-scoped history and private reports. Setting the Supabase variables enables persistent email/password authentication; the API verifies the Supabase session through the Supabase Auth user endpoint before issuing its own scoped session. Rate limiting and external threat-intelligence checks are not configured.
 
 Rakshak provides screening and educational guidance. It does not guarantee scam detection, verify a UPI recipient, intercept or freeze real payments, or provide forensic deepfake verification.

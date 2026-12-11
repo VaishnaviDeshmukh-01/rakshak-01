@@ -49,6 +49,9 @@ class AuthRequest(BaseModel):
     password: str = Field(min_length=8, max_length=128)
     role: Literal["Parent", "Guardian"] = "Parent"
 
+class SupabaseExchangeRequest(BaseModel):
+    access_token: str = Field(min_length=20, max_length=10000)
+
 class InviteRequest(BaseModel):
     name: str = Field(min_length=2, max_length=254)
     email: str | None = Field(default=None, min_length=3, max_length=254)
@@ -298,6 +301,31 @@ def login(payload: AuthRequest):
     password_hash, _ = hash_password(payload.password, user["salt"])
     if not secrets.compare_digest(password_hash, user["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid demo account details.")
+    safe_user = {key: user[key] for key in ("id", "name", "email", "role")}
+    return {"token": issue_session(user["id"]), "user": safe_user}
+
+
+@app.post("/api/auth/supabase")
+def exchange_supabase_session(payload: SupabaseExchangeRequest):
+    """Exchange a verified Supabase access token for Rakshak API session scope."""
+    supabase_url = os.getenv("SUPABASE_URL", "").rstrip("/")
+    supabase_key = os.getenv("SUPABASE_ANON_KEY", "")
+    if not supabase_url or not supabase_key:
+        raise HTTPException(status_code=503, detail="Supabase session exchange is not configured on the API.")
+    try:
+        response = httpx.get(f"{supabase_url}/auth/v1/user", headers={"apikey": supabase_key, "Authorization": f"Bearer {payload.access_token}"}, timeout=8)
+        response.raise_for_status()
+        identity = response.json()
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(status_code=401, detail="Supabase session is invalid or expired.")
+    email = normalize_email(str(identity.get("email", "")))
+    metadata = identity.get("user_metadata") or {}
+    name = str(metadata.get("name") or email.split("@")[0])[:100]
+    role = metadata.get("role") if metadata.get("role") in {"Parent", "Guardian"} else "Parent"
+    user = get_user_by_email(email)
+    if user is None:
+        password_hash, salt = hash_password(secrets.token_urlsafe(32))
+        user = create_user(email, name, role, password_hash, salt, f"supabase-{identity.get('id', secrets.token_urlsafe(18))}")
     safe_user = {key: user[key] for key in ("id", "name", "email", "role")}
     return {"token": issue_session(user["id"]), "user": safe_user}
 

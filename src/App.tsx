@@ -7,16 +7,15 @@ import {
 } from 'lucide-react'
 import './App.css'
 import './landing.css'
+import './product.css'
+import { analyzeMessage, type ScanResult } from './safety'
+import { addDemoActivity, getDemoActivity, subscribeDemoActivity, type ActivityRecord } from './demoStore'
+import { CommunityPage, DigitalArrestPage, GuardianPage, GuidedDemoPage, HistoryPage as ActivityHistoryPage, LandingPage, UpiSafetyPage } from './ProductPages'
 
-const API = `${import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'}/api`
-
-type ScanResult = {
-  risk_score: number; risk_level: 'Safe' | 'Suspicious' | 'Dangerous'; category: string
-  explanation: string; red_flags: string[]; psychological_techniques: string[]
-  recommended_next_steps: string[]; mode?: string
-}
+const API = import.meta.env.VITE_API_URL ? `${import.meta.env.VITE_API_URL.replace(/\/$/, '')}/api` : null
 
 async function postJson(path: string, body: object) {
+  if (!API) throw new Error('Backend is not configured; using the local demo safety engine.')
   const response = await fetch(`${API}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
   const data = await response.json().catch(() => null)
   if (!response.ok) throw new Error(data?.detail || 'The safety service could not be reached.')
@@ -30,7 +29,7 @@ function Brand() {
 function Sidebar({ open, close }: { open: boolean; close: () => void }) {
   const navigate = useNavigate()
   const items = [
-    ['/', 'Overview', Home], ['/scanner', 'Scam Scanner', ShieldCheck], ['/upi', 'UPI Safety', CreditCard],
+    ['/dashboard', 'Overview', Home], ['/scanner', 'Scam Scanner', ShieldCheck], ['/upi', 'UPI Safety', CreditCard],
     ['/arrest', 'Digital Arrest', Siren], ['/guardian', 'Guardian Alerts', Bell], ['/community', 'Threat Intelligence', Activity],
     ['/history', 'History & Analytics', History], ['/family', 'Family & Settings', Users],
   ] as const
@@ -39,9 +38,9 @@ function Sidebar({ open, close }: { open: boolean; close: () => void }) {
     <aside className={open ? 'sidebar open' : 'sidebar'}>
       <div className="sidebar-head"><Brand /><button className="icon-btn close-menu" onClick={close} aria-label="Close"><X size={18} /></button></div>
       <nav>
-        {items.map(([path, label, Icon]) => <NavLink key={path} to={path} end={path === '/'} onClick={close}><Icon size={18} /><span>{label}</span></NavLink>)}
+        {items.map(([path, label, Icon]) => <NavLink key={path} to={path} end={path === '/dashboard'} onClick={close}><Icon size={18} /><span>{label}</span></NavLink>)}
       </nav>
-      <div className="guardian-card"><div className="guardian-avatar">MS</div><div><strong>Meera Sharma</strong><small><span className="online-dot" /> Family guardian</small></div></div>
+      <div className="guardian-card"><div className="guardian-avatar">DG</div><div><strong>Guardian profile</strong><small><span className="online-dot" /> Demo family</small></div></div>
       <button className="signout" onClick={() => { close(); navigate('/login') }}><LogOut size={17} /> Sign out</button>
     </aside>
   </>
@@ -49,14 +48,17 @@ function Sidebar({ open, close }: { open: boolean; close: () => void }) {
 
 function Shell() {
   const [menuOpen, setMenuOpen] = useState(false)
+  const navigate = useNavigate()
   return <div className="app-shell">
     <Sidebar open={menuOpen} close={() => setMenuOpen(false)} />
     <main className="main-area">
-      <header className="topbar"><button className="icon-btn menu-btn" onClick={() => setMenuOpen(true)} aria-label="Open menu"><Menu size={20} /></button><Brand /><div className="top-actions"><button className="status-pill"><span /> Demo mode</button><button className="icon-btn" aria-label="Notifications" onClick={() => window.location.assign('/guardian')}><Bell size={18} /><span className="notification-dot" /></button><div className="avatar">AS</div></div></header>
+      <header className="topbar"><button className="icon-btn menu-btn" onClick={() => setMenuOpen(true)} aria-label="Open menu"><Menu size={20} /></button><Brand /><div className="top-actions"><button className="status-pill" onClick={() => navigate('/demo')}><span /> Demo mode</button><button className="icon-btn" aria-label="Notifications" onClick={() => navigate('/guardian')}><Bell size={18} /><span className="notification-dot" /></button><div className="avatar">AS</div></div></header>
       <div className="content"><Routes>
-        <Route path="/" element={<Dashboard />} /><Route path="/scanner" element={<Scanner />} /><Route path="/upi" element={<UpiSafety />} />
-        <Route path="/arrest" element={<DigitalArrest />} /><Route path="/guardian" element={<Guardian />} /><Route path="/community" element={<Community />} />
-        <Route path="/history" element={<HistoryPage />} /><Route path="/family" element={<Family />} /><Route path="/landing" element={<Landing />} /><Route path="/login" element={<Login />} />
+        <Route path="/" element={<LandingPage />} /><Route path="/dashboard" element={<Dashboard />} /><Route path="/demo" element={<GuidedDemoPage />} /><Route path="/scanner" element={<Scanner />} /><Route path="/upi" element={<UpiSafetyPage />} />
+        <Route path="/arrest" element={<DigitalArrestPage />} /><Route path="/guardian" element={<GuardianPage />} /><Route path="/community" element={<CommunityPage />} />
+        <Route path="/history" element={<ActivityHistoryPage />} /><Route path="/family" element={<Family />} /><Route path="/landing" element={<LandingPage />} /><Route path="/login" element={<Login />} />
+        <Route path="/classic/upi" element={<UpiSafety />} /><Route path="/classic/arrest" element={<DigitalArrest />} /><Route path="/classic/community" element={<Community />} /><Route path="/classic/guardian" element={<Guardian />} /><Route path="/classic/history" element={<HistoryPage />} /><Route path="/classic/demo" element={<GuidedDemo />} /><Route path="/classic/landing" element={<Landing />} />
+        <Route path="*" element={<NotFound />} />
       </Routes></div>
     </main>
   </div>
@@ -68,20 +70,34 @@ function PageTitle({ eyebrow, title, action }: { eyebrow: string; title: string;
 
 function Dashboard() {
   const navigate = useNavigate()
+  const activity = useDemoActivity()
+  const messages = activity.filter(item => item.kind === 'scan')
+  const payments = activity.filter(item => item.kind === 'payment')
+  const alerts = activity.filter(item => item.kind === 'alert' && !item.dismissed)
+  const riskEvents = [...messages, ...payments]
+  const safe = riskEvents.filter(item => item.risk_level === 'Safe').length
+  const suspicious = riskEvents.filter(item => item.risk_level === 'Suspicious').length
+  const dangerous = riskEvents.filter(item => item.risk_level === 'Dangerous').length
+  const total = riskEvents.length
+  const safeEnd = total ? safe / total * 100 : 0
+  const suspiciousEnd = total ? (safe + suspicious) / total * 100 : 0
+  const chartBackground = `conic-gradient(#4bd3aa 0 ${safeEnd}%, #e8b44e ${safeEnd}% ${suspiciousEnd}%, #ee7377 ${suspiciousEnd}% 100%)`
   return <>
-    <PageTitle eyebrow="MONDAY, 11 DECEMBER" title="Good morning, Aarav" action={<button className="primary-btn" onClick={() => navigate('/scanner')}><ShieldCheck size={17} /> Run a scan</button>} />
+    <PageTitle eyebrow="DEVICE-LOCAL DEMO ACTIVITY" title="Family protection overview" action={<button className="primary-btn" onClick={() => navigate('/demo')}><ShieldCheck size={17} /> Start guided demo</button>} />
+    <div className="shield-state"><ShieldCheck size={19} /><div><strong>Rakshak demo checks are ready</strong><span>Screening runs on this browser. It does not monitor devices or block real payments.</span></div><span>DEMO MODE</span></div>
     <section className="metric-grid">
-      <Metric icon={<ShieldCheck />} label="Protection status" value="Protected" detail="All safety checks active" tone="green" />
-      <Metric icon={<Activity />} label="Scans this week" value="18" detail="5% from last week" tone="blue" />
-      <Metric icon={<AlertTriangle />} label="Threats blocked" value="7" detail="3 require review" tone="amber" />
-      <Metric icon={<Users />} label="Family members" value="3" detail="2 connected" tone="violet" />
+      <Metric icon={<ShieldCheck />} label="Messages scanned" value={String(messages.length)} detail="This browser · demo mode" tone="green" />
+      <Metric icon={<MessageSquare />} label="Suspicious messages" value={String(messages.filter(item => item.risk_level !== 'Safe').length)} detail="Screening signals, not verdicts" tone="blue" />
+      <Metric icon={<CreditCard />} label="Risky payment checks" value={String(payments.filter(item => item.risk_level !== 'Safe').length)} detail="Illustrative risk checks" tone="amber" />
+      <Metric icon={<Bell />} label="Active family alerts" value={String(alerts.length)} detail="Local demo alerts" tone="violet" />
     </section>
     <div className="dashboard-grid">
       <section className="panel risk-panel"><div className="panel-heading"><div><span className="section-kicker">WEEKLY SECURITY</span><h2>Risk overview</h2></div><button className="text-btn" onClick={() => navigate('/history')}>View report <ChevronRight size={15} /></button></div>
-        <div className="chart-wrap"><div className="donut"><div><strong>18</strong><small>Total scans</small></div></div><div className="chart-legend"><Legend color="green" label="Safe" value="6" /><Legend color="amber" label="Suspicious" value="7" /><Legend color="red" label="Dangerous" value="5" /></div></div>
+        {total ? <div className="chart-wrap"><div className="donut" style={{ background: chartBackground }}><div><strong>{total}</strong><small>Local checks</small></div></div><div className="chart-legend"><Legend color="green" label="Safe" value={String(safe)} /><Legend color="amber" label="Suspicious" value={String(suspicious)} /><Legend color="red" label="Dangerous" value={String(dangerous)} /></div></div> : <div className="empty-dashboard"><ShieldCheck size={24} /><strong>No activity on this device yet</strong><span>Run a demo to populate this overview. No sample statistics are shown as real data.</span><button className="text-btn" onClick={() => navigate('/demo')}>Try a guided demo <ChevronRight size={15} /></button></div>}
       </section>
-      <section className="panel alerts-panel"><div className="panel-heading"><div><span className="section-kicker">LIVE ACTIVITY</span><h2>Recent alerts</h2></div><span className="count-badge">3</span></div>
-        <AlertItem tone="red" title="Digital arrest threat" detail="Aarav · 12 minutes ago" /><AlertItem tone="amber" title="Unknown UPI recipient" detail="Aarav · 1 hour ago" /><AlertItem tone="green" title="Suspicious link cleared" detail="Meera · 3 hours ago" />
+      <section className="panel alerts-panel"><div className="panel-heading"><div><span className="section-kicker">LOCAL ACTIVITY</span><h2>Recent activity</h2></div><span className="count-badge">{activity.length}</span></div>
+        {activity.slice(0, 3).map(item => <AlertItem key={item.id} tone={item.severity === 'high' || item.risk_level === 'Dangerous' ? 'red' : item.risk_level === 'Suspicious' || item.severity === 'medium' ? 'amber' : 'green'} title={item.title} detail={`${item.kind} · ${new Date(item.timestamp).toLocaleString()}`} onClick={() => navigate(item.kind === 'alert' ? '/guardian' : '/history')} />)}
+        {activity.length === 0 && <div className="empty-activity">Your scans, payment checks and family alerts will appear here.</div>}
       </section>
     </div>
     <section className="quick-section"><div className="panel-heading"><div><span className="section-kicker">SAFETY TOOLS</span><h2>Quick actions</h2></div></div><div className="quick-grid">
@@ -90,17 +106,47 @@ function Dashboard() {
   </>
 }
 
+function useDemoActivity(): ActivityRecord[] {
+  const [activity, setActivity] = useState<ActivityRecord[]>(() => getDemoActivity())
+  useEffect(() => subscribeDemoActivity(() => setActivity(getDemoActivity())), [])
+  return activity
+}
+
 function Metric({ icon, label, value, detail, tone }: { icon: React.ReactNode; label: string; value: string; detail: string; tone: string }) { return <article className="metric"><div className={`metric-icon ${tone}`}>{icon}</div><div><span>{label}</span><strong>{value}</strong><small>{detail}</small></div></article> }
 function Legend({ color, label, value }: { color: string; label: string; value: string }) { return <div className="legend"><span className={color} /><span>{label}</span><strong>{value}</strong></div> }
-function AlertItem({ tone, title, detail }: { tone: string; title: string; detail: string }) { return <button className="alert-item"><span className={`alert-dot ${tone}`} /><div><strong>{title}</strong><small>{detail}</small></div><ChevronRight size={16} /></button> }
+function AlertItem({ tone, title, detail, onClick }: { tone: string; title: string; detail: string; onClick: () => void }) { return <button className="alert-item" onClick={onClick}><span className={`alert-dot ${tone}`} /><div><strong>{title}</strong><small>{detail}</small></div><ChevronRight size={16} /></button> }
 function Quick({ icon, title, detail, onClick }: { icon: React.ReactNode; title: string; detail: string; onClick: () => void }) { return <button className="quick-card" onClick={onClick}><div className="quick-icon">{icon}</div><div><strong>{title}</strong><span>{detail}</span></div><ChevronRight size={17} /></button> }
 
+function NotFound() { const navigate = useNavigate(); return <section className="panel not-found"><span className="section-kicker">PAGE NOT FOUND</span><h2>This Rakshak page isn’t available.</h2><p>Use the overview or open the guided safety demo.</p><div><button className="primary-btn" onClick={() => navigate('/dashboard')}>Go to overview</button><button className="secondary-btn" onClick={() => navigate('/demo')}>Try guided demo</button></div></section> }
+
 function Scanner() {
+  const navigate = useNavigate()
   const [text, setText] = useState('')
+  const [inputMode, setInputMode] = useState<'message' | 'url'>('message')
   const [result, setResult] = useState<ScanResult | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const scan = async (value = text) => { if (!value.trim()) return; setLoading(true); setError(''); try { setResult(await postJson('/scans', { text: value, media_type: 'text' })) } catch (e) { setError(e instanceof Error ? e.message : 'Scan failed') } finally { setLoading(false) } }
+  const [analysisMode, setAnalysisMode] = useState(API ? 'Configured safety API' : 'Local rule-based demo')
+  const scan = async (value = text) => {
+    if (!value.trim()) return
+    setLoading(true)
+    setError('')
+    let analysis = analyzeMessage(value)
+    if (API) {
+      try {
+        analysis = await postJson('/scans', { text: value, media_type: inputMode }) as ScanResult
+        setAnalysisMode('Backend rule-based screen')
+      } catch {
+        setError('Safety API unavailable. Showing a local rule-based demo result; this is not a guarantee of safety.')
+        setAnalysisMode('Local rule-based fallback')
+      }
+    } else {
+      setAnalysisMode('Local rule-based demo')
+    }
+    setResult(analysis)
+    addDemoActivity({ kind: 'scan', title: analysis.category, detail: `${analysis.risk_level} · ${analysis.risk_score}/100`, risk_level: analysis.risk_level, risk_score: analysis.risk_score })
+    setLoading(false)
+  }
   const demos = [
     ['Digital arrest', 'CBI cyber crime police is arresting you. Do not tell anyone and transfer ₹50,000 immediately to verify. Stay on this video call.'],
     ['Electricity bill', 'Your electricity supply will be disconnected today. Pay the urgent bill now through http://electric-bill-pay.example/UPI.'],
@@ -108,13 +154,14 @@ function Scanner() {
   ]
   return <>
     <PageTitle eyebrow="AI SCAM DETECTION" title="Scam Scanner" />
-    <div className="scanner-layout"><section className="panel scanner-input"><div className="input-tabs"><button className="active"><MessageSquare size={16} /> Message</button><button><Link2 size={16} /> URL</button><button><Image size={16} /> Image</button></div>
-      <label htmlFor="scan-text">Paste suspicious content</label><textarea id="scan-text" value={text} onChange={e => setText(e.target.value)} placeholder="Paste a message, URL or describe a screenshot…" />
+    <div className="scanner-layout"><section className="panel scanner-input"><div className="input-tabs"><button className={inputMode === 'message' ? 'active' : ''} onClick={() => setInputMode('message')}><MessageSquare size={16} /> Message</button><button className={inputMode === 'url' ? 'active' : ''} onClick={() => setInputMode('url')}><Link2 size={16} /> URL</button><button disabled title="Image OCR is not configured in this demo"><Image size={16} /> Image unavailable</button></div>
+      <label htmlFor="scan-text">{inputMode === 'url' ? 'Paste a suspicious URL' : 'Paste suspicious content'}</label><textarea id="scan-text" value={text} onChange={e => setText(e.target.value)} placeholder={inputMode === 'url' ? 'https://example.invalid/verify-account' : 'Paste an SMS, WhatsApp message, or financial alert…'} />
       <div className="demo-strip"><span>Try a demo</span>{demos.map(([name, value]) => <button key={name} onClick={() => { setText(value); void scan(value) }}>{name}</button>)}</div>
       {error && <div className="error-state">{error}</div>}<button className="primary-btn full" disabled={loading || !text.trim()} onClick={() => void scan()}>{loading ? 'Analyzing…' : 'Analyze for scams'}<ShieldCheck size={17} /></button>
       <small className="privacy-note"><LockKeyhole size={13} /> Content is analyzed for safety. No OTP or PIN is requested or stored.</small>
-    </section><section className="panel result-panel"><div className="panel-heading"><h2>Analysis</h2><span className="demo-tag">DEMO SAFE</span></div>
+    </section><section className="panel result-panel"><div className="panel-heading"><h2>Analysis</h2><span className="demo-tag">{analysisMode}</span></div>
       {!result ? <div className="empty-result"><div className="empty-ring"><ShieldCheck /></div><h3>Ready to scan</h3><p>Paste content or choose a scenario to inspect risk indicators.</p></div> : <Result result={result} />}
+      {result && result.risk_level !== 'Safe' && <button className="primary-btn full" onClick={() => navigate('/upi', { state: { value: 'upi://pay?pa=verify-now@upi&pn=Unfamiliar%20Recipient&am=25000', recipientName: 'Unfamiliar recipient', amount: 25000, recipientFamiliar: false, communityReported: false } })}>Continue to payment safety <ChevronRight size={16} /></button>}
     </section></div>
   </>
 }
@@ -123,6 +170,7 @@ function Result({ result }: { result: ScanResult }) {
   const tone = result.risk_level.toLowerCase()
   return <div className="scan-result"><div className={`risk-score ${tone}`}><div><strong>{result.risk_score}</strong><span>/100</span></div><small>{result.risk_level} risk</small></div><div className="result-copy"><span>SCAM CATEGORY</span><h3>{result.category}</h3><p>{result.explanation}</p></div>
     <div className="result-section"><h4>Red flags</h4><div className="tag-grid">{result.red_flags.map(flag => <span key={flag}><AlertTriangle size={13} />{flag}</span>)}</div></div>
+    {result.evidence.length > 0 && <div className="result-section"><h4>Language or details that matched</h4><div className="evidence-list">{result.evidence.map(item => <code key={item}>{item}</code>)}</div></div>}
     {result.psychological_techniques.length > 0 && <div className="result-section"><h4>Manipulation techniques</h4><p>{result.psychological_techniques.join(' · ')}</p></div>}
     <div className="next-steps"><h4>Recommended next steps</h4>{result.recommended_next_steps.map(step => <div key={step}><ShieldCheck size={15} /><span>{step}</span></div>)}</div>
   </div>
@@ -163,9 +211,21 @@ function Threat({ value, type, reports }: { value:string;type:string;reports:str
 
 function HistoryPage() { const [scanType, setScanType] = useState('All'); const rows=[['11 Dec, 10:42','Digital arrest scam','Dangerous','90'],['11 Dec, 09:18','Electricity bill','Suspicious','72'],['10 Dec, 18:05','Kirana payment','Safe','12'],['10 Dec, 14:31','UPI payment check','Suspicious','68']] as const; return <><PageTitle eyebrow="ACTIVITY LOG" title="History & Analytics"/><section className="history-stats"><article><span>Total scans</span><strong>18</strong></article><article><span>Dangerous</span><strong className="red-text">5</strong></article><article><span>Suspicious</span><strong className="amber-text">7</strong></article><article><span>Safe</span><strong className="green-text">6</strong></article></section><section className="panel"><div className="table-tools"><h2>Recent activity</h2><select value={scanType} onChange={e=>setScanType(e.target.value)}><option>All</option><option>Safe</option><option>Suspicious</option><option>Dangerous</option></select></div><div className="table-wrap"><table><thead><tr><th>Time</th><th>Type</th><th>Risk</th><th>Score</th></tr></thead><tbody>{rows.filter(r=>scanType==='All'||r[2]===scanType).map(row=><tr key={row[0]}><td>{row[0]}</td><td>{row[1]}</td><td><span className={`risk-label ${row[2].toLowerCase()}`}>{row[2]}</span></td><td>{row[3]}</td></tr>)}</tbody></table></div></section></> }
 
-function Family() { const [name,setName]=useState(''); const [inviteSent,setInviteSent]=useState(false); const invite=async()=>{await postJson('/family/invitations',{name}).catch(()=>undefined);setInviteSent(true)}; return <><PageTitle eyebrow="FAMILY SHIELD" title="Family & Settings"/><div className="settings-grid"><section className="panel"><div className="panel-heading"><h2>Family members</h2><span className="count-badge">3</span></div>{[['AS','Aarav Sharma','Parent','Protected'],['MS','Meera Sharma','Guardian','Online'],['RS','Rohan Sharma','Parent','Away']].map(([initial,name,role,status])=><div className="member-row" key={name}><div className="member-avatar">{initial}</div><div><strong>{name}</strong><small>{role}</small></div><span className="member-status"><span/> {status}</span></div>)}</section><section className="panel"><h2>Invite family member</h2><label htmlFor="invite-name">Name or email</label><input id="invite-name" value={name} onChange={e=>setName(e.target.value)} placeholder="family@example.com"/><button className="primary-btn full" disabled={!name.trim()} onClick={()=>void invite()}>Send secure invitation</button>{inviteSent&&<div className="success-state"><ShieldCheck size={16}/> Demo invitation prepared. No email was sent.</div>}</section></div></> }
+function Family() { const [name,setName]=useState(''); const [inviteSent,setInviteSent]=useState(false); const invite=async()=>{await postJson('/family/invitations',{name}).catch(()=>undefined);setInviteSent(true)}; return <><PageTitle eyebrow="FAMILY SETTINGS · DEMO PROFILES" title="Family & Settings"/><p className="local-disclaimer">The names and statuses shown here are example profiles for this demo. Invitations are not emailed.</p><div className="settings-grid"><section className="panel"><div className="panel-heading"><h2>Example family members</h2><span className="demo-tag">SAMPLE DATA</span></div>{[['AS','Parent profile','Parent','Demo'],['MS','Guardian profile','Guardian','Demo'],['RS','Family profile','Parent','Demo']].map(([initial,name,role,status])=><div className="member-row" key={name}><div className="member-avatar">{initial}</div><div><strong>{name}</strong><small>{role}</small></div><span className="member-status"><span/> {status}</span></div>)}</section><section className="panel"><h2>Invite family member</h2><label htmlFor="invite-name">Name or email</label><input id="invite-name" value={name} onChange={e=>setName(e.target.value)} placeholder="family@example.com"/><button className="primary-btn full" disabled={!name.trim()} onClick={()=>void invite()}>Prepare demo invitation</button>{inviteSent&&<div className="success-state"><ShieldCheck size={16}/> Demo invitation prepared. No email was sent.</div>}</section></div></> }
 
 function Login() { const navigate=useNavigate(); const [mode,setMode]=useState<'login'|'register'>('login'); const [name,setName]=useState('Aarav Sharma'); const [email,setEmail]=useState('parent@example.com'); const [password,setPassword]=useState(''); const [role,setRole]=useState<'Parent'|'Guardian'>('Parent'); const [error,setError]=useState(''); const submit=async()=>{setError(''); try {await postJson(mode==='login'?'/auth/login':'/auth/register',{name,email,password,role});navigate('/')}catch(e){setError(e instanceof Error?e.message:'Authentication failed')}}; return <div className="login-wrap"><section className="login-card"><Brand/><h1>{mode==='login'? 'Protect your family':'Create your family shield'}</h1><p>{mode==='login'? 'Sign in to your Rakshak account.':'Register a local demo account.'}</p><div className="segmented"><button className={mode==='login'?'active':''} onClick={()=>setMode('login')}>Sign in</button><button className={mode==='register'?'active':''} onClick={()=>setMode('register')}>Register</button></div>{error&&<div className="error-state">{error}</div>}<label>Email</label><input value={email} onChange={e=>setEmail(e.target.value)} placeholder="you@example.com"/> {mode==='register'&&<><label>Name</label><input value={name} onChange={e=>setName(e.target.value)} placeholder="Full name"/><label>Role</label><select value={role} onChange={e=>setRole(e.target.value as 'Parent'|'Guardian')}><option>Parent</option><option>Guardian</option></select></>}<label>Password</label><input type="password" value={password} onChange={e=>setPassword(e.target.value)} placeholder="Minimum 8 characters"/><button className="primary-btn full" disabled={password.length<8} onClick={()=>void submit()}>{mode==='login'? 'Sign in':'Create account'}</button><button className="text-btn center" onClick={()=>navigate('/')}>Continue to demo dashboard</button></section></div> }
+
+function GuidedDemo() {
+  const [scenario, setScenario] = useState('digital-arrest')
+  const [result, setResult] = useState<ScanResult | null>(null)
+  const scenarios = [
+    { id: 'digital-arrest', label: 'Digital arrest', message: 'CBI cyber crime police is arresting you. Do not tell anyone and transfer ₹50,000 immediately. Stay on this video call.' },
+    { id: 'electricity', label: 'Fake electricity bill', message: 'Your electricity connection will be disconnected today. Pay the urgent bill now through http://electric-bill-pay.example/UPI.' },
+    { id: 'kirana', label: 'Normal Kirana payment', message: 'You paid ₹450 to Sharma Kirana Store. UPI transaction completed successfully.' },
+  ]
+  const selected = scenarios.find(item => item.id === scenario)!
+  return <><PageTitle eyebrow="GUIDED DEMO · SAMPLE CONTENT" title="See Rakshak in action" /><section className="panel"><div className="segmented">{scenarios.map(item => <button key={item.id} className={scenario === item.id ? 'active' : ''} onClick={() => { setScenario(item.id); setResult(null) }}>{item.label}</button>)}</div><div className="demo-message"><span>INCOMING MESSAGE</span><p>{selected.message}</p><button className="primary-btn" onClick={() => setResult(analyzeMessage(selected.message))}>Analyze this message <ShieldCheck size={16} /></button></div>{result && <Result result={result} />}</section></>
+}
 
 function Landing() { const navigate=useNavigate(); return <main className="landing"><section className="landing-hero"><div className="landing-copy"><Brand/><span className="landing-kicker">FAMILY CYBER SAFETY</span><h1>Protect the people you love.</h1><p>Screen suspicious messages, pause risky payments, and keep a trusted guardian informed.</p><div className="landing-actions"><button className="primary-btn" onClick={()=>navigate('/login')}>Start protection</button><button className="secondary-btn" onClick={()=>navigate('/scanner')}>Try scam scanner</button></div></div><div className="landing-shield"><ShieldCheck size={86}/><strong>Rakshak shield active</strong><small>Demo security dashboard</small></div></section></main> }
 

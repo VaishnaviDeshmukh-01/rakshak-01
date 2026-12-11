@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import hashlib
 import os
+import re
 import secrets
 from typing import Literal
 from urllib.parse import parse_qs, urlparse
@@ -26,10 +27,14 @@ invitations: list[dict] = []
 
 class ScanRequest(BaseModel):
     text: str = Field(min_length=1, max_length=10000)
-    media_type: Literal["text", "url", "image", "audio", "video"] = "text"
+    media_type: Literal["text", "url"] = "text"
 
 class UpiRequest(BaseModel):
     value: str = Field(min_length=1, max_length=2000)
+    recipient_name: str | None = Field(default=None, max_length=120)
+    amount: float | None = Field(default=None, ge=0, le=10000000)
+    recipient_familiar: bool | None = None
+    community_reported: bool = False
 
 class ReportRequest(BaseModel):
     kind: Literal["upi", "phone", "url"]
@@ -53,44 +58,107 @@ def hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
 
 def detect_scam(text: str, media_type: str) -> dict:
     sample = text.lower()
-    red_flags = []
-    techniques = []
+    red_flags: list[str] = []
+    techniques: list[str] = []
+    evidence: list[str] = []
+    category = "No obvious scam indicators"
+    score = 8
 
-    arrest_words = ["police", "cbi", "cyber crime", "arrest", "digital arrest", "video call"]
-    if any(word in sample for word in arrest_words):
-        red_flags.extend(["Authority impersonation", "Threat of arrest", "Instruction to remain isolated"])
-        techniques.extend(["Fear", "Authority pressure", "Isolation"])
-    if any(word in sample for word in ["urgent", "immediately", "within", "today", "now"]):
-        red_flags.append("Artificial urgency")
-        techniques.append("Scarcity pressure")
-    if any(word in sample for word in ["upi", "pay", "payment", "money", "transfer", "fee", "fine"]):
-        red_flags.append("Request for money or transfer")
-        techniques.append("Financial pressure")
-    if any(word in sample for word in ["otp", "password", "pin", "aadhaar", "bank details"]):
-        red_flags.append("Requests for sensitive credentials")
+    def has_any(*terms: str) -> bool:
+        return any(term in sample for term in terms)
+
+    authority = has_any("police", "cbi", "crime branch", "customs officer", "court officer")
+    arrest = has_any("arrest", "digital arrest", "under investigation", "case against you")
+    money_request = has_any("pay", "payment", "money", "transfer", "upi", "fine", "fee", "deposit")
+    urgency = has_any("urgent", "immediately", "within 24 hours", "today", "right now", "now")
+    link_match = re.search(r"(?:https?://|www\.|bit\.ly/|tinyurl\.com/|t\.co/)[^\s]+", sample)
+
+    if authority and arrest:
+        score += 32
+        category = "Digital arrest impersonation"
+        red_flags.extend(["Police or agency impersonation", "Threat of arrest"])
+        techniques.extend(["Fear", "Authority pressure"])
+        evidence.extend([term for term in ("police", "cbi", "arrest", "investigation") if term in sample])
+        if has_any("video call", "stay on the call", "do not tell anyone", "stay alone", "isolate"):
+            score += 14
+            red_flags.append("Video-call intimidation or isolation")
+            techniques.append("Isolation")
+            evidence.extend([term for term in ("video call", "do not tell anyone", "stay alone") if term in sample])
+
+    kyc = has_any("kyc", "know your customer") and has_any("expire", "update", "suspend", "block", "verify", "limited")
+    if kyc:
+        score += 28
+        category = "Fake KYC or account-blocking message"
+        red_flags.append("KYC or account-blocking pressure")
+        techniques.append("Fear of losing account access")
+        evidence.extend([term for term in ("kyc", "expire", "update", "suspend", "block") if term in sample])
+
+    electricity = has_any("electricity", "electric bill", "power bill", "electricity bill") and has_any("disconnect", "disconnection", "cut off", "suspend")
+    if electricity:
+        score += 27
+        category = "Fake electricity bill warning"
+        red_flags.append("Threatened service disconnection")
+        techniques.append("Urgency and fear")
+        evidence.extend([term for term in ("electricity", "electric bill", "power bill", "disconnect", "disconnection") if term in sample])
+
+    otp_request = has_any("otp", "one time password", "verification code") and has_any("share", "tell", "send", "enter", "provide", "reply")
+    if otp_request:
+        score += 34
+        category = "OTP or credential theft attempt"
+        red_flags.append("Request to disclose a one-time code")
         techniques.append("Credential harvesting")
-    if any(word in sample for word in ["link", "http", "http:", "bit.ly", "shorturl"]):
-        red_flags.append("Suspicious or shortened link")
-    if any(word in sample for word in ["electricity", "electric bill", "power connection"]):
-        red_flags.append("Bill-payment pretext")
+        evidence.extend([term for term in ("otp", "one time password", "verification code", "share", "enter") if term in sample])
 
-    score = min(100, 18 * len(set(red_flags)))
+    if has_any("customer support", "customer care", "helpline", "support agent") and has_any("anydesk", "screen share", "remote access", "refund", "install this app"):
+        score += 34
+        category = "Fake customer-support scam"
+        red_flags.append("Support impersonation with remote-access or refund pretext")
+        techniques.append("Trust exploitation")
+        evidence.extend([term for term in ("customer support", "customer care", "anydesk", "screen share", "remote access", "refund") if term in sample])
+
+    if has_any("lottery", "prize winner", "you have won", "claim your reward") and money_request:
+        score += 30
+        category = "Lottery or reward-fee scam"
+        red_flags.append("Prize claim linked to a payment request")
+        techniques.extend(["Reward bait", "Financial pressure"])
+        evidence.extend([term for term in ("lottery", "prize winner", "you have won", "claim your reward") if term in sample])
+
+    if has_any("bank account", "account", "debit card") and has_any("blocked", "blocking", "suspended", "frozen"):
+        score += 24
+        category = "Bank account blocking threat"
+        red_flags.append("Threat of account suspension")
+        techniques.append("Fear of loss")
+        evidence.extend([term for term in ("bank account", "blocked", "blocking", "suspended", "frozen") if term in sample])
+
+    if urgency and money_request:
+        score += 18
+        red_flags.append("Urgent payment or transfer pressure")
+        techniques.append("Artificial urgency")
+        evidence.extend([term for term in ("urgent", "immediately", "within 24 hours", "today", "right now", "now") if term in sample])
+    elif urgency:
+        score += 8
+        red_flags.append("Urgency language")
+        techniques.append("Artificial urgency")
+
+    if link_match:
+        score += 20
+        red_flags.append("Unverified link included in the message")
+        evidence.append(link_match.group(0)[:180])
+
     if not red_flags:
-        score = 12
         level = "Safe"
-        category = "No obvious scam indicators"
-    elif score >= 65:
-        level = "Dangerous"
-        category = "Digital arrest or financial coercion" if "Threat of arrest" in red_flags else "Impersonation or payment scam"
+        explanation = "No obvious scam indicators were found in this text. This screening is not a guarantee of safety."
     else:
-        level = "Suspicious"
-        category = "Potential payment or impersonation scam"
+        score = min(100, score)
+        level = "Dangerous" if score >= 65 else "Suspicious" if score >= 25 else "Safe"
+        evidence_text = ", ".join(dict.fromkeys(evidence)) or "coercive or unusual wording"
+        explanation = f"The message contains indicators such as {evidence_text}. These patterns can be used to pressure people into sharing information or sending money. This screening is not a guarantee."
 
-    next_steps = ["Do not share OTPs, PINs or passwords.", "Call the organisation through its official number."]
+    next_steps = ["Do not share OTPs, UPI PINs, passwords, or banking details.", "Verify the claim using an official contact method."]
     if level != "Safe":
-        next_steps.insert(0, "Pause and contact a trusted family member.")
-    if "Threat of arrest" in red_flags:
-        next_steps = ["End the call and do not stay isolated.", "Real authorities do not demand money through video calls.", "Verify through official police or CBI channels.", "Report to 1930 or cybercrime.gov.in."]
+        next_steps.insert(0, "Pause and show this message to a trusted family member.")
+    if category == "Digital arrest impersonation":
+        next_steps = ["End the call and do not stay isolated.", "Real authorities do not demand money through video calls.", "Verify through official channels.", "Report cyber financial fraud at 1930 or cybercrime.gov.in."]
 
     result = {
         "risk_score": score,
@@ -99,8 +167,9 @@ def detect_scam(text: str, media_type: str) -> dict:
         "explanation": "The analysis found indicators commonly associated with coercive or deceptive messages. This is a screening result, not a guarantee.",
         "red_flags": list(dict.fromkeys(red_flags)),
         "psychological_techniques": list(dict.fromkeys(techniques)),
+        "evidence": list(dict.fromkeys(evidence)),
         "recommended_next_steps": next_steps,
-        "mode": "Rule-based demo" if media_type != "image" else "Image screening demo",
+        "mode": "Rule-based demo",
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     scans.insert(0, result)
@@ -152,21 +221,37 @@ def check_upi(payload: UpiRequest):
     parsed = urlparse(value)
     params = parse_qs(parsed.query) if parsed.scheme == "upi" else {}
     upi_id = params.get("pa", [None])[0]
-    name = params.get("pn", [None])[0]
+    name = params.get("pn", [None])[0] or payload.recipient_name
     amount = params.get("am", [None])[0]
     if "@" not in (upi_id or ""):
         upi_id = value if "@" in value else None
 
     red_flags = []
-    amount_value = float(amount) if amount else None
+    try:
+        amount_value = float(amount) if amount is not None else payload.amount
+    except ValueError:
+        amount_value = payload.amount
+        red_flags.append("Amount could not be parsed from the payment URI")
+    score = 8
     if not upi_id:
+        score += 15
         red_flags.append("UPI recipient could not be identified")
-    if amount_value and amount_value >= 10000:
-        red_flags.append("Large amount: review carefully")
-    if any(word in value.lower() for word in ["refund", "lottery", "police", "reward"]):
-        red_flags.append("Unusual payment context")
-
-    score = min(100, 25 * len(red_flags) + (20 if amount_value and amount_value >= 10000 else 0))
+    if payload.recipient_familiar is False:
+        score += 18
+        red_flags.append("Recipient is marked as unfamiliar")
+    if payload.community_reported:
+        score += 65
+        red_flags.append("This recipient is flagged by community reports")
+    if amount_value is not None and amount_value >= 100000:
+        score += 30
+        red_flags.append("Very large payment amount: verify independently")
+    elif amount_value is not None and amount_value >= 25000:
+        score += 20
+        red_flags.append("Large payment amount: review carefully")
+    if any(word in value.lower() for word in ["refund", "lottery", "police", "reward", "verify", "electricity", "reconnect", "disconnect"]):
+        score += 28
+        red_flags.append("Payment context contains common scam pretexts")
+    score = min(score, 100)
     if score >= 65:
         level = "Dangerous"
     elif score >= 25:
@@ -177,7 +262,9 @@ def check_upi(payload: UpiRequest):
     result = {
         "recipient_name": name,
         "upi_id": upi_id,
-        "amount": amount,
+        "amount": amount if amount is not None else (str(payload.amount) if payload.amount is not None else None),
+        "recipient_familiar": payload.recipient_familiar,
+        "community_reported": payload.community_reported,
         "risk_score": score,
         "risk_level": level,
         "explanation": "Illustrative screen only. Rakshak cannot verify that a recipient is legitimate or freeze a real UPI transaction.",

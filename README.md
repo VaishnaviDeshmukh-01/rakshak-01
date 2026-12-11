@@ -61,6 +61,8 @@ py -m pytest -q
 
 ## External services
 
-The app runs in clearly labelled demo mode without credentials. Set `GEMINI_API_KEY` for Gemini integration, and configure Supabase URL/key values for production authentication and realtime. Current demo data and API records are in-memory and restart with the backend process.
+When `VITE_API_URL` is unset, the frontend uses a transparent local rule-based screening demo and stores demo activity in this browser's local storage. This lets the guided message → payment pause → guardian alert scenario run without an API. That activity does not sync across devices.
+
+Setting `VITE_API_URL` enables calls to the FastAPI service, but the service currently keeps users, sessions, alerts, reports, and scans in process memory. They reset when the service restarts and are not protected by production authentication or database access controls. Gemini and Supabase are not integrated in the current code; adding their keys will not enable those services. Do not enter real credentials or sensitive financial information.
 
 Rakshak provides screening and educational guidance. It does not guarantee scam detection, verify a UPI recipient, intercept or freeze real payments, or provide forensic deepfake verification.

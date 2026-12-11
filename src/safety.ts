@@ -260,8 +260,8 @@ export function analyzeMessage(text: string): ScanResult {
     recommended_next_steps: category === 'Digital arrest impersonation'
       ? ['End the call and do not stay isolated.', 'Real authorities do not demand money through video calls.', 'Verify through official channels.', 'Report cyber financial fraud at 1930 or cybercrime.gov.in.']
       : recommendations,
-    mode: 'Local rule-based demo',
-    analysis_mode: 'Offline rule-based screen · no AI claim',
+    mode: 'On-device rules',
+    analysis_mode: 'On-device explainable rules · no AI service configured',
   }
 }
 
@@ -316,7 +316,7 @@ export function checkPayment(input: PaymentInput): PaymentResult {
   if (upiId && validVpa(upiId) && !input.recipientFamiliar) findings.push({ code: 'new-recipient', title: 'Recipient is marked as unfamiliar', explanation: 'You marked this recipient as unfamiliar. Verify the exact handle and name in your trusted payment app before proceeding.', severity: 'medium', points: 14 })
   if (input.communityReported) findings.push({ code: 'community-indicator', title: 'User marked this recipient as community-reported', explanation: 'This report was selected in the form and has not been independently verified by Rakshak.', severity: 'high', points: 42 })
   if (amount !== undefined && amount >= 100000) findings.push({ code: 'very-large-amount', title: 'Very large payment amount', explanation: 'The amount is high enough to merit a separate recipient and purpose check before approval.', severity: 'medium', points: 24, evidence: String(amount) })
-  else if (amount !== undefined && amount >= 25000) findings.push({ code: 'large-amount', title: 'Large payment amount', explanation: 'The amount is above the demo review threshold. This is context only, not evidence that the payment is fraudulent.', severity: 'low', points: 12, evidence: String(amount) })
+  else if (amount !== undefined && amount >= 25000) findings.push({ code: 'large-amount', title: 'Large payment amount', explanation: 'The amount is above a review threshold. This is context only, not evidence that the payment is fraudulent.', severity: 'low', points: 12, evidence: String(amount) })
   if (hasTerm(raw.toLowerCase(), ['refund', 'lottery', 'police', 'reward', 'verify', 'electricity', 'reconnect', 'disconnect'])) {
     findings.push({ code: 'scam-context', title: 'Payment text includes a common scam pretext', explanation: 'Refund, prize, authority, verification, or utility-reconnection language can be used in scams. Verify the request independently.', severity: 'medium', points: 20, evidence: 'payment text contains a common scam pretext' })
   }

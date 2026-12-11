@@ -11,12 +11,13 @@ import './product.css'
 import { analyzeMessage, type ScanResult } from './safety'
 import { addDemoActivity, type ActivityRecord } from './demoStore'
 import { useSafetyActivity } from './useSafetyActivity'
+import { extractTextFromImage } from './ocr'
 import { AcademyPage, CommunityPage, DigitalArrestPage, EmergencyPage, GuardianPage, GuidedDemoPage, HistoryPage as ActivityHistoryPage, LandingPage, ProductInfoPage, UpiSafetyPage, UrlScannerPage } from './ProductPages'
 
 const API = import.meta.env.VITE_API_URL ? `${import.meta.env.VITE_API_URL.replace(/\/$/, '')}/api` : null
 
 async function postJson(path: string, body: object) {
-  if (!API) throw new Error('Backend is not configured; using the local demo safety engine.')
+  if (!API) throw new Error('Backend is not configured; using the on-device safety engine.')
   const token = window.localStorage.getItem('rakshak-auth-token')
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (token) headers.Authorization = `Bearer ${token}`
@@ -53,7 +54,7 @@ function Sidebar({ open, close }: { open: boolean; close: () => void }) {
       <nav>
         {items.map(([path, label, Icon]) => <NavLink key={path} to={path} end={path === '/dashboard'} onClick={close}><Icon size={18} /><span>{label}</span></NavLink>)}
       </nav>
-      <div className="guardian-card"><div className="guardian-avatar">DG</div><div><strong>Guardian profile</strong><small><span className="online-dot" /> Demo family</small></div></div>
+      <div className="guardian-card"><div className="guardian-avatar">DG</div><div><strong>Family links</strong><small><span className="online-dot" /> Check connection status</small></div></div>
       <button className="signout" onClick={() => { close(); void signOut() }}><LogOut size={17} /> Sign out</button>
     </aside>
   </>
@@ -66,7 +67,7 @@ function Shell() {
   return <div className="app-shell">
     <Sidebar open={menuOpen} close={() => setMenuOpen(false)} />
     <main className="main-area">
-      <header className="topbar"><button className="icon-btn menu-btn" onClick={() => setMenuOpen(true)} aria-label="Open menu"><Menu size={20} /></button><Brand /><div className="top-actions"><button className="status-pill" onClick={() => navigate('/demo')}><span /> {accountApiActive ? 'Account API' : 'Demo mode'}</button><button className="icon-btn" aria-label="Notifications" onClick={() => navigate('/guardian')}><Bell size={18} /><span className="notification-dot" /></button><div className="avatar">AS</div></div></header>
+      <header className="topbar"><button className="icon-btn menu-btn" onClick={() => setMenuOpen(true)} aria-label="Open menu"><Menu size={20} /></button><Brand /><div className="top-actions"><button className="status-pill" onClick={() => navigate('/guardian')}><span /> {accountApiActive ? 'Account connected' : 'On-device mode'}</button><button className="icon-btn" aria-label="Notifications" onClick={() => navigate('/guardian')}><Bell size={18} /><span className="notification-dot" /></button><div className="avatar">AS</div></div></header>
       <div className="content"><Routes>
         <Route path="/" element={<LandingPage />} /><Route path="/dashboard" element={<Dashboard />} /><Route path="/demo" element={<GuidedDemoPage />} /><Route path="/scanner" element={<Scanner />} /><Route path="/url-scanner" element={<UrlScannerPage />} /><Route path="/upi" element={<UpiSafetyPage />} />
         <Route path="/arrest" element={<DigitalArrestPage />} /><Route path="/guardian" element={<GuardianPage />} /><Route path="/community" element={<CommunityPage />} />
@@ -100,14 +101,14 @@ function Dashboard() {
   const suspiciousEnd = total ? (safe + suspicious) / total * 100 : 0
   const chartBackground = `conic-gradient(#4bd3aa 0 ${safeEnd}%, #e8b44e ${safeEnd}% ${suspiciousEnd}%, #ee7377 ${suspiciousEnd}% 100%)`
   return <>
-    <PageTitle eyebrow={accountApiActive ? 'ACCOUNT-SCOPED ACTIVITY' : 'DEVICE-LOCAL DEMO ACTIVITY'} title="Family protection overview" action={<button className="primary-btn" onClick={() => navigate('/demo')}><ShieldCheck size={17} /> Start guided demo</button>} />
-    <div className="shield-state"><ShieldCheck size={19} /><div><strong>Rakshak safety checks are ready</strong><span>Screening runs only when you submit content. It does not monitor devices or block real payments.</span></div><span>{accountApiActive ? 'API MODE' : 'DEMO MODE'}</span></div>
-    <section className="activity-score"><div><span className="section-kicker">LOCAL ACTIVITY INDICATOR</span><strong>{activityScore === null ? '—' : activityScore}</strong></div><p>{activityScore === null ? 'Complete a demo check to calculate this activity indicator.' : `Formula: 100 − 12 × ${dangerous} dangerous check(s) − 5 × ${suspicious} suspicious check(s).` } This is not a measure of your actual protection or security.</p></section>
+    <PageTitle eyebrow={accountApiActive ? 'ACCOUNT-SCOPED ACTIVITY' : 'ON-DEVICE ACTIVITY'} title="Family protection overview" action={<button className="primary-btn" onClick={() => navigate('/scanner')}><ShieldCheck size={17} /> Check a message</button>} />
+    <div className="shield-state"><ShieldCheck size={19} /><div><strong>Rakshak safety checks are ready</strong><span>Screening runs only when you submit content. It does not monitor devices or block real payments.</span></div><span>{accountApiActive ? 'CONNECTED' : 'LOCAL FALLBACK'}</span></div>
+    <section className="activity-score"><div><span className="section-kicker">ACTIVITY INDICATOR</span><strong>{activityScore === null ? '—' : activityScore}</strong></div><p>{activityScore === null ? 'Complete a safety check to calculate this activity indicator.' : `Formula: 100 − 12 × ${dangerous} dangerous check(s) − 5 × ${suspicious} suspicious check(s).` } This is not a measure of your actual protection or security.</p></section>
     <section className="metric-grid">
-      <Metric icon={<ShieldCheck />} label="Messages scanned" value={String(messages.length)} detail={accountApiActive ? 'This account · SQLite history' : 'This browser · demo mode'} tone="green" />
+      <Metric icon={<ShieldCheck />} label="Messages scanned" value={String(messages.length)} detail={accountApiActive ? 'This account · saved history' : 'This browser · local history'} tone="green" />
       <Metric icon={<MessageSquare />} label="Suspicious messages" value={String(messages.filter(item => item.risk_level !== 'Safe').length)} detail="Screening signals, not verdicts" tone="blue" />
       <Metric icon={<CreditCard />} label="Risky payment checks" value={String(payments.filter(item => item.risk_level !== 'Safe').length)} detail="Illustrative risk checks" tone="amber" />
-      <Metric icon={<Bell />} label="Active family alerts" value={String(alerts.length)} detail="Local demo alerts" tone="violet" />
+      <Metric icon={<Bell />} label="Active family alerts" value={String(alerts.length)} detail={accountApiActive ? 'Connected family inbox' : 'This browser only'} tone="violet" />
     </section>
     <div className="dashboard-grid">
       <section className="panel risk-panel"><div className="panel-heading"><div><span className="section-kicker">WEEKLY SECURITY</span><h2>Risk overview</h2></div><button className="text-btn" onClick={() => navigate('/history')}>View report <ChevronRight size={15} /></button></div>
@@ -142,26 +143,50 @@ function Scanner() {
   const [result, setResult] = useState<ScanResult | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const [analysisMode, setAnalysisMode] = useState(API ? 'Configured safety API' : 'Local rule-based demo')
-  const scan = async (value = text) => {
+  const [analysisMode, setAnalysisMode] = useState(API ? 'Configured safety API' : 'On-device rules')
+  const [ocrLoading, setOcrLoading] = useState(false)
+  const [ocrStatus, setOcrStatus] = useState('')
+  const scan = async (value = text, mediaType: 'text' | 'image' = 'text') => {
     if (!value.trim()) return
     setLoading(true)
     setError('')
     let analysis = analyzeMessage(value)
     if (API) {
       try {
-        analysis = await postJson('/scans', { text: value, media_type: 'text' }) as ScanResult
-        setAnalysisMode('Backend rule-based screen')
+        analysis = await postJson('/scans', { text: value, media_type: mediaType }) as ScanResult
+        setAnalysisMode(analysis.analysis_mode || 'Hybrid safety screen')
       } catch {
-        setError('Safety API unavailable. Showing a local rule-based demo result; this is not a guarantee of safety.')
-        setAnalysisMode('Local rule-based fallback')
+        setError('Safety API unavailable. Showing the on-device result; this is not a guarantee of safety.')
+        setAnalysisMode('On-device rules · API unavailable')
       }
     } else {
-      setAnalysisMode('Local rule-based demo')
+      setAnalysisMode('On-device rules')
     }
     setResult(analysis)
     addDemoActivity({ kind: 'scan', title: analysis.category, detail: `${analysis.risk_tier} · ${analysis.risk_score}/100`, risk_level: analysis.risk_level, risk_score: analysis.risk_score, findings: analysis.findings.map(finding => finding.title), explanation: analysis.explanation })
     setLoading(false)
+  }
+  const handleImage = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const image = event.target.files?.[0]
+    event.target.value = ''
+    if (!image) return
+    if (!image.type.startsWith('image/')) { setError('Choose an image file.'); return }
+    if (image.size > 10 * 1024 * 1024) { setError('Choose an image smaller than 10 MB.'); return }
+    setOcrLoading(true)
+    setError('')
+    setOcrStatus('Reading text on this device…')
+    try {
+      const extracted = await extractTextFromImage(image, progress => setOcrStatus(`Reading text on this device… ${Math.round(progress * 100)}%`))
+      if (!extracted.text) { setError('No readable text was found. Try a clearer screenshot.'); return }
+      setText(extracted.text)
+      setOcrStatus(`Text extracted on this device · ${Math.round(extracted.confidence)}% OCR confidence`)
+      await scan(extracted.text, 'image')
+    } catch {
+      setError('Image text extraction failed. You can still paste the message manually.')
+      setOcrStatus('')
+    } finally {
+      setOcrLoading(false)
+    }
   }
   const demos = [
     ['Digital arrest', 'CBI cyber crime police is arresting you. Do not tell anyone and transfer ₹50,000 immediately to verify. Stay on this video call.'],
@@ -169,12 +194,12 @@ function Scanner() {
     ['Normal payment', 'You paid ₹450 to Sharma Kirana Store. UPI transaction completed successfully.'],
   ]
   return <>
-    <PageTitle eyebrow="MESSAGE SAFETY SCREEN · EXPLAINABLE RULES" title="Scam Scanner" />
-    <div className="scanner-layout"><section className="panel scanner-input"><div className="input-tabs"><button className="active"><MessageSquare size={16} /> Message</button><button onClick={() => navigate('/url-scanner')}><Link2 size={16} /> URL Scanner</button><button disabled title="Image OCR is not configured in this demo"><Image size={16} /> Image unavailable</button></div>
+    <PageTitle eyebrow="MESSAGE SAFETY SCREEN · EXPLAINABLE SIGNALS" title="Scam Scanner" />
+    <div className="scanner-layout"><section className="panel scanner-input"><div className="input-tabs"><button className="active"><MessageSquare size={16} /> Message</button><button onClick={() => navigate('/url-scanner')}><Link2 size={16} /> URL Scanner</button><label className="input-tab-button"><Image size={16} /> {ocrLoading ? 'Reading…' : 'Upload image'}<input type="file" accept="image/*" onChange={event => void handleImage(event)} disabled={ocrLoading} /></label></div>
       <label htmlFor="scan-text">Paste suspicious content</label><textarea id="scan-text" value={text} onChange={e => setText(e.target.value)} placeholder="Paste an SMS, WhatsApp message, or financial alert…" />
       <div className="demo-strip"><span>Try a demo</span>{demos.map(([name, value]) => <button key={name} onClick={() => { setText(value); void scan(value) }}>{name}</button>)}</div>
-      {error && <div className="error-state">{error}</div>}<button className="primary-btn full" disabled={loading || !text.trim()} onClick={() => void scan()}>{loading ? 'Analyzing…' : 'Analyze for scams'}<ShieldCheck size={17} /></button>
-      <small className="privacy-note"><LockKeyhole size={13} /> Content is analyzed for safety. No OTP or PIN is requested or stored.</small>
+      {ocrStatus && <div className="success-state" role="status">{ocrStatus}</div>}{error && <div className="error-state">{error}</div>}<button className="primary-btn full" disabled={loading || ocrLoading || !text.trim()} onClick={() => void scan()}>{loading ? 'Analyzing…' : 'Analyze for scams'}<ShieldCheck size={17} /></button>
+      <small className="privacy-note"><LockKeyhole size={13} /> Image OCR runs in this browser. Rakshak stores derived safety results, not the uploaded image or raw message.</small>
     </section><section className="panel result-panel"><div className="panel-heading"><h2>Analysis</h2><span className="demo-tag">{analysisMode}</span></div>
       {!result ? <div className="empty-result"><div className="empty-ring"><ShieldCheck /></div><h3>Ready to scan</h3><p>Paste content or choose a scenario to inspect risk indicators.</p></div> : <Result result={result} />}
       {result && result.risk_level !== 'Safe' && <button className="primary-btn full" onClick={() => navigate('/upi', { state: { value: 'upi://pay?pa=verify-now@upi&pn=Unfamiliar%20Recipient&am=25000', recipientName: 'Unfamiliar recipient', amount: 25000, recipientFamiliar: false, communityReported: false } })}>Continue to payment safety <ChevronRight size={16} /></button>}

@@ -69,6 +69,22 @@ class AuthSession(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
+class FamilyLink(Base):
+    __tablename__ = "family_links"
+    __table_args__ = (UniqueConstraint("owner_id", "invited_email", name="uq_family_invite_email"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    owner_id: Mapped[str] = mapped_column(ForeignKey("user_accounts.id", ondelete="CASCADE"), index=True)
+    member_id: Mapped[str | None] = mapped_column(ForeignKey("user_accounts.id", ondelete="SET NULL"), index=True, nullable=True)
+    invited_email: Mapped[str] = mapped_column(String(254), index=True)
+    invited_name: Mapped[str] = mapped_column(String(100))
+    role: Mapped[str] = mapped_column(String(16), default="Guardian")
+    status: Mapped[str] = mapped_column(String(16), default="Pending", index=True)
+    invite_token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 Base.metadata.create_all(engine)
 with engine.begin() as connection:
     existing_columns = {column["name"] for column in inspect(engine).get_columns("safety_events")}
@@ -165,6 +181,44 @@ def list_community_reports(owner_id: str) -> list[dict]:
     with SessionLocal() as session:
         reports = session.scalars(select(CommunityReport).where(CommunityReport.owner_id == owner_id).order_by(CommunityReport.created_at.desc())).all()
         return [{"id": report.id, "kind": report.kind, "value": report.value, "count": report.count, "created_at": report.created_at.isoformat()} for report in reports]
+
+
+def create_family_invitation(owner_id: str, invited_email: str, invited_name: str, token_hash: str) -> dict:
+    with SessionLocal() as session:
+        link = FamilyLink(owner_id=owner_id, invited_email=invited_email, invited_name=invited_name, invite_token_hash=token_hash)
+        session.add(link)
+        session.commit()
+        session.refresh(link)
+        return {"id": link.id, "email": link.invited_email, "name": link.invited_name, "role": link.role, "status": link.status, "created_at": link.created_at.isoformat()}
+
+
+def accept_family_invitation(token_hash: str, member_id: str, member_email: str) -> dict | None:
+    with SessionLocal() as session:
+        link = session.scalar(select(FamilyLink).where(FamilyLink.invite_token_hash == token_hash, FamilyLink.status == "Pending"))
+        if link is None or link.invited_email != member_email:
+            return None
+        link.member_id = member_id
+        link.status = "Connected"
+        link.accepted_at = datetime.now(timezone.utc)
+        session.commit()
+        return {"id": link.id, "owner_id": link.owner_id, "member_id": link.member_id, "name": link.invited_name, "role": link.role, "status": link.status}
+
+
+def list_family_links(user_id: str) -> list[dict]:
+    with SessionLocal() as session:
+        links = session.scalars(select(FamilyLink).where((FamilyLink.owner_id == user_id) | (FamilyLink.member_id == user_id)).order_by(FamilyLink.created_at.desc())).all()
+        result = []
+        for link in links:
+            other_id = link.member_id if link.owner_id == user_id else link.owner_id
+            other = session.get(UserAccount, other_id) if other_id else None
+            result.append({"id": link.id, "name": other.name if other else link.invited_name, "email": other.email if other else link.invited_email, "role": link.role, "status": link.status, "is_owner": link.owner_id == user_id})
+        return result
+
+
+def linked_user_ids(user_id: str) -> list[str]:
+    with SessionLocal() as session:
+        links = session.scalars(select(FamilyLink).where(FamilyLink.status == "Connected", (FamilyLink.owner_id == user_id) | (FamilyLink.member_id == user_id))).all()
+        return list(dict.fromkeys([user_id] + [link.member_id if link.owner_id == user_id else link.owner_id for link in links if link.member_id or link.owner_id]))
 
 
 def get_user_by_email(email: str) -> dict | None:

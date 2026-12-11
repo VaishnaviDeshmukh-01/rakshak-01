@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import hashlib
 import ipaddress
+import json
 import math
 import os
 import re
@@ -12,25 +13,21 @@ from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
-from storage import create_auth_session, create_community_report, create_user, get_analytics, get_user_by_email, get_user_for_session, list_community_reports, list_safety_events, record_safety_event, revoke_auth_session
+import httpx
+
+from storage import accept_family_invitation, create_auth_session, create_community_report, create_family_invitation, create_user, get_analytics, get_user_by_email, get_user_for_session, linked_user_ids, list_community_reports, list_family_links, list_safety_events, record_safety_event, revoke_auth_session
 
 app = FastAPI(title="Rakshak API", version="1.0.0")
 bearer_scheme = HTTPBearer(auto_error=False)
 allowed_origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if origin.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=allowed_origins, allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
 
-alerts: list[dict] = []
 reports: list[dict] = []
 scans: list[dict] = []
-family_members = [
-    {"id": "1", "name": "Aarav Sharma", "role": "Parent", "status": "Protected", "initials": "AS"},
-    {"id": "2", "name": "Meera Sharma", "role": "Guardian", "status": "Online", "initials": "MS"},
-]
-invitations: list[dict] = []
 
 class ScanRequest(BaseModel):
     text: str = Field(min_length=1, max_length=10000)
-    media_type: Literal["text", "url"] = "text"
+    media_type: Literal["text", "url", "image"] = "text"
 
 class UrlRequest(BaseModel):
     value: str = Field(min_length=1, max_length=2048)
@@ -54,6 +51,10 @@ class AuthRequest(BaseModel):
 
 class InviteRequest(BaseModel):
     name: str = Field(min_length=2, max_length=254)
+    email: str | None = Field(default=None, min_length=3, max_length=254)
+
+class AcceptInviteRequest(BaseModel):
+    token: str = Field(min_length=16, max_length=200)
 
 
 def hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
@@ -228,11 +229,54 @@ def detect_scam(text: str, media_type: str) -> dict:
         "psychological_techniques": list(dict.fromkeys(techniques)),
         "evidence": list(dict.fromkeys(evidence)),
         "recommended_next_steps": next_steps,
-        "mode": "Rule-based demo",
-        "analysis_mode": "Backend rule-based screen · no AI claim",
+        "mode": "Explainable rules",
+        "analysis_mode": "Explainable rule screen · no AI service configured",
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     scans.insert(0, result)
+    return result
+
+
+async def apply_optional_ai_layer(text: str, result: dict) -> dict:
+    """Use an explicitly configured OpenAI-compatible endpoint as a second opinion.
+
+    No cloud call occurs unless both variables are configured. The deterministic rule
+    result remains authoritative for explanations and is returned on any AI failure.
+    """
+    endpoint = os.getenv("AI_ANALYSIS_URL", "").strip()
+    api_key = os.getenv("AI_ANALYSIS_API_KEY", "").strip()
+    if not endpoint or not api_key:
+        return result
+    prompt = ("Assess this suspicious-message screening result. Return JSON only with "
+        "risk_adjustment (-15..20), confidence (0..1), findings (max 3 short objects "
+        "with title, explanation, severity), and summary. Do not claim certainty.\n"
+        f"Existing rule result: {json.dumps({k: result.get(k) for k in ('risk_score', 'risk_tier', 'category', 'findings')})}\n"
+        f"Message: {text[:6000]}")
+    try:
+        async with httpx.AsyncClient(timeout=8) as client:
+            response = await client.post(endpoint, headers={"Authorization": f"Bearer {api_key}"}, json={
+                "model": os.getenv("AI_ANALYSIS_MODEL", "small-safety-model"),
+                "messages": [{"role": "system", "content": "You are a cautious scam-safety second opinion."}, {"role": "user", "content": prompt}],
+                "temperature": 0,
+                "response_format": {"type": "json_object"},
+            })
+            response.raise_for_status()
+            payload = response.json()
+        content = payload.get("choices", [{}])[0].get("message", {}).get("content", payload)
+        parsed = json.loads(content) if isinstance(content, str) else content
+        adjustment = max(-15, min(20, int(parsed.get("risk_adjustment", 0))))
+        ai_findings = parsed.get("findings", []) if isinstance(parsed.get("findings", []), list) else []
+        for index, finding in enumerate(ai_findings[:3]):
+            if not isinstance(finding, dict) or not finding.get("title") or not finding.get("explanation"): continue
+            result["findings"].append({"code": f"ai-indicator-{index + 1}", "title": str(finding["title"])[:180], "explanation": str(finding["explanation"])[:700], "severity": str(finding.get("severity", "medium"))[:20], "points": 0})
+        result["risk_score"] = max(0, min(100, int(result["risk_score"]) + adjustment))
+        score = result["risk_score"]
+        result["risk_level"] = "Dangerous" if score >= 65 else "Suspicious" if score >= 30 else "Safe"
+        result["risk_tier"] = "Critical" if score >= 85 else "High" if score >= 65 else "Medium" if score >= 30 else "Low"
+        result["analysis_mode"] = f"Hybrid screen · explainable rules + configured AI second opinion ({int(float(parsed.get('confidence', 0)) * 100)}% AI confidence)"
+        result["ai_second_opinion"] = {"configured": True, "confidence": max(0, min(1, float(parsed.get("confidence", 0)))), "summary": str(parsed.get("summary", "AI second opinion added context; it is not a guarantee."))[:500]}
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError):
+        result["ai_second_opinion"] = {"configured": True, "available": False, "summary": "The optional AI second opinion was unavailable; explainable rules were used."}
     return result
 
 @app.post("/api/auth/register")
@@ -267,17 +311,27 @@ def logout(user: dict = Depends(require_user), credentials: HTTPAuthorizationCre
 @app.post("/api/family/invitations")
 def invite_family(payload: InviteRequest, user: dict = Depends(require_user)):
     token = secrets.token_urlsafe(24)
-    invitation = {"id": f"invite-{len(invitations)+1}", "owner_id": user["id"], "name": payload.name.strip(), "status": "Pending", "token": token, "created_at": datetime.now(timezone.utc).isoformat()}
-    invitations.insert(0, invitation)
-    return {"id": invitation["id"], "name": invitation["name"], "status": invitation["status"]}
+    email = normalize_email(payload.email or payload.name)
+    display_name = payload.name.strip() if payload.email else email.split("@")[0]
+    invitation = create_family_invitation(user["id"], email, display_name, hashlib.sha256(token.encode()).hexdigest())
+    return {**invitation, "invite_token": token}
+
+
+@app.post("/api/family/invitations/accept")
+def accept_invite(payload: AcceptInviteRequest, user: dict = Depends(require_user)):
+    link = accept_family_invitation(hashlib.sha256(payload.token.encode()).hexdigest(), user["id"], user["email"])
+    if link is None:
+        raise HTTPException(status_code=400, detail="This invitation is invalid, expired, or addressed to another account.")
+    return link
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "demo_mode": True, "history_storage": "sqlite", "gemini_configured": bool(os.getenv("GEMINI_API_KEY"))}
+    return {"status": "ok", "demo_mode": False, "history_storage": "sqlite_or_postgres", "hybrid_ai_configured": bool(os.getenv("AI_ANALYSIS_URL") and os.getenv("AI_ANALYSIS_API_KEY"))}
 
 @app.post("/api/scans")
-def create_scan(payload: ScanRequest, user: dict = Depends(require_user)):
+async def create_scan(payload: ScanRequest, user: dict = Depends(require_user)):
     result = detect_scam(payload.text, payload.media_type)
+    result = await apply_optional_ai_layer(payload.text, result)
     record_safety_event("message", result, user["id"])
     return result
 
@@ -419,7 +473,7 @@ def check_upi(payload: UpiRequest, user: dict = Depends(require_user)):
     result = {
         "recipient_name": name,
         "upi_id": upi_id,
-        "amount": str(amount_value) if amount_value is not None else None,
+        "amount": f"{amount_value:g}" if amount_value is not None else None,
         "recipient_familiar": payload.recipient_familiar,
         "community_reported": payload.community_reported,
         "risk_score": score,
@@ -456,7 +510,7 @@ def get_history(limit: int = 100, user: dict = Depends(require_user)):
 
 @app.get("/api/family")
 def get_family(user: dict = Depends(require_user)):
-    return {"members": family_members}
+    return {"members": list_family_links(user["id"])}
 
 @app.get("/api/alerts")
 def get_alerts(user: dict = Depends(require_user)):
@@ -465,9 +519,8 @@ def get_alerts(user: dict = Depends(require_user)):
 
 @app.post("/api/alerts")
 def create_alert(payload: dict, user: dict = Depends(require_user)):
-    alert = {"id": f"alert-{len(alerts)+1}", "time": datetime.now(timezone.utc).isoformat(), "reviewed": False, **payload}
-    alerts.insert(0, alert)
-    record_safety_event("alert", {
+    alert = {"title": str(payload.get("title", "Family safety alert"))[:180], "detail": str(payload.get("detail", "A family safety alert was created."))[:2000], "severity": str(payload.get("severity", "medium"))[:24]}
+    alert_result = {
         "category": str(payload.get("title", "Family safety alert")),
         "explanation": str(payload.get("detail", "A family safety alert was created.")),
         "risk_score": 0,
@@ -475,8 +528,11 @@ def create_alert(payload: dict, user: dict = Depends(require_user)):
         "risk_tier": "Low",
         "severity": str(payload.get("severity", "medium")),
         "findings": [],
-    }, user["id"])
-    return alert
+    }
+    recipients = linked_user_ids(user["id"])
+    for recipient_id in recipients:
+        record_safety_event("alert", alert_result, recipient_id)
+    return {"id": secrets.token_urlsafe(12), "created_at": datetime.now(timezone.utc).isoformat(), "recipients": len(recipients), **alert}
 
 @app.get("/api/reports")
 def get_reports(user: dict = Depends(require_user)):

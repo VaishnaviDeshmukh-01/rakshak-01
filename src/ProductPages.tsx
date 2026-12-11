@@ -177,17 +177,46 @@ export function GuardianPage() {
   const activity = useSafetyActivity()
   const accountApiActive = Boolean(API_ORIGIN && window.localStorage.getItem('rakshak-auth-token'))
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [family, setFamily] = useState<Array<{ id: string; name: string; email: string; role: string; status: string; is_owner: boolean }>>([])
+  const [inviteName, setInviteName] = useState('')
+  const [inviteEmail, setInviteEmail] = useState('')
+  const [inviteToken, setInviteToken] = useState('')
+  const [familyMessage, setFamilyMessage] = useState('')
   const alerts = activity.filter(item => item.kind === 'alert' && !item.dismissed)
   const relatedActivity = activity.filter(item => item.kind === 'scan' || item.kind === 'payment').slice(0, 4)
   const markReviewed = (item: ActivityRecord) => updateDemoActivity(item.id, { reviewed: true })
   const dismiss = (item: ActivityRecord) => updateDemoActivity(item.id, { dismissed: true })
+  useEffect(() => {
+    if (!accountApiActive || !API_ORIGIN) return
+    const token = window.localStorage.getItem('rakshak-auth-token')
+    void fetch(`${API_ORIGIN}/api/family`, { headers: { Authorization: `Bearer ${token}` } }).then(response => response.ok ? response.json() : null).then(data => { if (data?.members) setFamily(data.members) }).catch(() => undefined)
+  }, [accountApiActive])
+  const invite = async () => {
+    if (!inviteName.trim() || !inviteEmail.trim()) return
+    try {
+      const data = await postApi('/family/invitations', { name: inviteName, email: inviteEmail })
+      setInviteToken(data?.invite_token || '')
+      setFamilyMessage('Invitation created. Share the one-time invite code with your guardian through a trusted channel.')
+      setFamily([...family, data])
+      setInviteName(''); setInviteEmail('')
+    } catch (error) { setFamilyMessage(error instanceof Error ? error.message : 'Could not create the invitation.') }
+  }
+  const accept = async () => {
+    if (!inviteToken.trim()) return
+    try {
+      const data = await postApi('/family/invitations/accept', { token: inviteToken.trim() })
+      setFamilyMessage('Family link connected. High-risk alerts will now be visible to both accounts.')
+      setFamily([...family, data]); setInviteToken('')
+    } catch (error) { setFamilyMessage(error instanceof Error ? error.message : 'Could not accept the invitation.') }
+  }
 
   return <>
-    <Heading eyebrow={accountApiActive ? 'FAMILY GUARDIAN · ACCOUNT-SCOPED' : 'FAMILY GUARDIAN · BROWSER-LOCAL DEMO'} title="Guardian protection" />
-    <section className="guardian-overview"><div className="guardian-person"><div className="member-avatar">AS</div><div><strong>Parent profile</strong><small>Demo profile · same browser</small></div><span className="member-status"><span /> Connected locally</span></div><div className="guardian-person"><div className="member-avatar">MS</div><div><strong>Guardian profile</strong><small>Demo profile · same browser</small></div><span className="member-status"><span /> Connected locally</span></div></section>
-    <section className="panel guardian-alerts"><div className="panel-heading"><div><span className="section-kicker">NOT REALTIME · {accountApiActive ? 'ACCOUNT HISTORY' : 'THIS DEVICE ONLY'}</span><h2>Family alerts</h2></div><span className="count-badge">{alerts.length}</span></div>
-      {alerts.map(item => <article className="guardian-alert" key={item.id}><span className={`severity ${item.severity || 'medium'}`}>{item.severity || 'medium'}</span><div className="guardian-alert-copy"><h3>{item.title}</h3><p>{item.detail}</p><small>{new Date(item.timestamp).toLocaleString()}</small>{item.reviewed && <span className="reviewed-label"><Check size={13} /> Reviewed</span>}{selectedId === item.id && <p className="alert-expanded">This local demo alert was created by a safety action in this browser. It does not notify a real person unless a backend integration is configured.</p>}</div><div className="alert-controls"><button className="secondary-btn" onClick={() => setSelectedId(selectedId === item.id ? null : item.id)}>{selectedId === item.id ? 'Hide details' : 'Details'}</button><button className="secondary-btn" onClick={() => markReviewed(item)} disabled={item.reviewed}>Mark reviewed</button><button className="text-btn" onClick={() => dismiss(item)} aria-label={`Dismiss ${item.title}`}><X size={15} /> Dismiss</button></div></article>)}
-      {alerts.length === 0 && <div className="empty-dashboard"><Bell size={22} /><strong>No active family alerts</strong><span>When a demo safety pause sends an alert, it will appear here on this device.</span></div>}
+    <Heading eyebrow={accountApiActive ? 'FAMILY GUARDIAN · ACCOUNT-SCOPED' : 'FAMILY GUARDIAN · LOCAL FALLBACK'} title="Guardian protection" />
+    <section className="panel family-link-panel"><div className="panel-heading"><div><span className="section-kicker">PRIVATE FAMILY LINKS</span><h2>Connect a parent or guardian</h2></div><span className="demo-tag">{accountApiActive ? 'CONNECTED SERVICE' : 'SIGN IN TO CONNECT'}</span></div><p className="local-disclaimer">Family links use account email addresses and one-time invite codes. Rakshak shares alert summaries, not the original message or uploaded image.</p>{accountApiActive ? <><div className="family-link-form"><input value={inviteName} onChange={event => setInviteName(event.target.value)} placeholder="Guardian name" aria-label="Guardian name" /><input value={inviteEmail} onChange={event => setInviteEmail(event.target.value)} placeholder="Guardian email" type="email" aria-label="Guardian email" /><button className="secondary-btn" onClick={() => void invite()}>Create invite</button></div><div className="family-link-form"><input value={inviteToken} onChange={event => setInviteToken(event.target.value)} placeholder="Paste invite code to accept" aria-label="Family invite code" /><button className="secondary-btn" onClick={() => void accept()}>Accept invite</button></div>{inviteToken && <code className="invite-code">One-time invite code: {inviteToken}</code>}{familyMessage && <div className="success-state" role="status">{familyMessage}</div>}<div className="family-members">{family.map(member => <span key={member.id}><strong>{member.name}</strong><small>{member.role} · {member.status}</small></span>)}{family.length === 0 && <small>No linked family account yet.</small>}</div></> : <p>Sign in to create a multi-device family link. Without an account, alerts remain only in this browser.</p>}</section>
+    <section className="guardian-overview"><div className="guardian-person"><div className="member-avatar">AS</div><div><strong>Current account</strong><small>{accountApiActive ? 'Authenticated parent or guardian' : 'This browser'}</small></div><span className="member-status"><span /> {accountApiActive ? 'Connected' : 'Local only'}</span></div><div className="guardian-person"><div className="member-avatar">+</div><div><strong>{family.length ? `${family.length} linked account(s)` : 'No linked guardian'}</strong><small>High-risk summaries are shared after connection</small></div><span className="member-status"><span /> {family.length ? 'Connected' : 'Waiting'}</span></div></section>
+    <section className="panel guardian-alerts"><div className="panel-heading"><div><span className="section-kicker">{accountApiActive ? 'ACCOUNT-SCOPED ALERTS' : 'THIS DEVICE ONLY'}</span><h2>Family alerts</h2></div><span className="count-badge">{alerts.length}</span></div>
+      {alerts.map(item => <article className="guardian-alert" key={item.id}><span className={`severity ${item.severity || 'medium'}`}>{item.severity || 'medium'}</span><div className="guardian-alert-copy"><h3>{item.title}</h3><p>{item.detail}</p><small>{new Date(item.timestamp).toLocaleString()}</small>{item.reviewed && <span className="reviewed-label"><Check size={13} /> Reviewed</span>}{selectedId === item.id && <p className="alert-expanded">This alert contains a derived safety summary. The original message and image are not sent to linked accounts.</p>}</div><div className="alert-controls"><button className="secondary-btn" onClick={() => setSelectedId(selectedId === item.id ? null : item.id)}>{selectedId === item.id ? 'Hide details' : 'Details'}</button><button className="secondary-btn" onClick={() => markReviewed(item)} disabled={item.reviewed}>Mark reviewed</button><button className="text-btn" onClick={() => dismiss(item)} aria-label={`Dismiss ${item.title}`}><X size={15} /> Dismiss</button></div></article>)}
+      {alerts.length === 0 && <div className="empty-dashboard"><Bell size={22} /><strong>No active family alerts</strong><span>High-risk checks will appear here after a linked account sends an alert.</span></div>}
     </section>
     <section className="panel related-activity"><div className="panel-heading"><div><span className="section-kicker">RECENT CHECKS</span><h2>Family activity</h2></div><span className="demo-tag">LOCAL DEMO</span></div>
       {relatedActivity.map(item => <div className="activity-row" key={item.id}><span className={`risk-label ${(item.risk_level || 'Safe').toLowerCase()}`}>{item.risk_level}</span><strong>{item.title}</strong><small>{item.detail}</small><time>{new Date(item.timestamp).toLocaleString()}</time></div>)}

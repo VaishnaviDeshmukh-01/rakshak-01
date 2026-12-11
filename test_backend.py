@@ -70,9 +70,26 @@ def test_registration_login_and_role():
 
 
 def test_family_invitation_is_pending():
-    response = client.post('/api/family/invitations', json={'name': 'guardian@example.com'}, headers=auth_headers())
+    response = client.post('/api/family/invitations', json={'name': 'Guardian', 'email': f'guardian-{uuid4().hex}@example.test'}, headers=auth_headers())
     assert response.status_code == 200
     assert response.json()['status'] == 'Pending'
+    assert response.json()['invite_token']
+
+
+def test_family_link_fan_outs_alerts_to_connected_account():
+    owner_headers = auth_headers()
+    guardian_email = f'linked-{uuid4().hex}@example.test'
+    invitation = client.post('/api/family/invitations', json={'name': 'Linked Guardian', 'email': guardian_email}, headers=owner_headers).json()
+    guardian = client.post('/api/auth/register', json={'name': 'Linked Guardian', 'email': guardian_email, 'password': 'linked-password-123', 'role': 'Guardian'})
+    guardian_headers = {'Authorization': f"Bearer {guardian.json()['token']}"}
+    accepted = client.post('/api/family/invitations/accept', json={'token': invitation['invite_token']}, headers=guardian_headers)
+    assert accepted.status_code == 200
+    assert accepted.json()['status'] == 'Connected'
+    alert = client.post('/api/alerts', json={'title': 'High-risk test alert', 'detail': 'Review this safety event.', 'severity': 'high'}, headers=owner_headers)
+    assert alert.status_code == 200
+    assert alert.json()['recipients'] == 2
+    guardian_alerts = client.get('/api/alerts', headers=guardian_headers).json()['alerts']
+    assert any(item['title'] == 'High-risk test alert' for item in guardian_alerts)
 
 
 def test_fake_kyc_and_otp_patterns_are_flagged():
@@ -112,9 +129,10 @@ def test_upi_check_uses_explicit_familiarity_and_community_inputs():
     assert 'This recipient is flagged by community reports' in data['red_flags']
 
 
-def test_unsupported_image_analysis_is_not_claimed():
+def test_image_analysis_accepts_ocr_text_without_storing_the_image():
     response = client.post('/api/scans', json={'text': 'screenshot text', 'media_type': 'image'}, headers=auth_headers())
-    assert response.status_code == 422
+    assert response.status_code == 200
+    assert 'Explainable' in response.json()['analysis_mode']
 
 
 def test_scan_history_persists_summary_without_raw_message():

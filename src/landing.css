@@ -1,0 +1,14 @@
+.landing { min-height: calc(100vh - 68px); display: grid; place-items: center; }
+.landing-hero { width: min(980px, 100%); min-height: 470px; display: grid; grid-template-columns: 1fr 280px; align-items: center; gap: 48px; }
+.landing-copy .brand { color: #18384a; margin-bottom: 42px; }
+.landing-copy .brand span:last-child { color: #18384a; }
+.landing-kicker { display: block; color: #168d78; font-size: 11px; font-weight: 800; letter-spacing: 1.2px; }
+.landing-copy h1 { max-width: 520px; color: #17384b; font-size: 52px; line-height: 1.05; margin: 12px 0 18px; }
+.landing-copy p { max-width: 500px; color: #6f828d; font-size: 16px; line-height: 1.6; }
+.landing-actions { display: flex; gap: 8px; margin-top: 24px; }
+.landing-shield { height: 280px; border: 1px solid #cfe1e5; border-radius: 8px; background: #f8fbfb; display: flex; flex-direction: column; align-items: center; justify-content: center; color: #168d78; text-align: center; }
+.landing-shield strong { color: #18384a; font-size: 14px; margin-top: 16px; }
+.landing-shield small { color: #82949e; margin-top: 6px; }
+.login-card select { width: 100%; height: 42px; border: 1px solid var(--border); border-radius: 6px; padding: 0 10px; background: #fff; }
+@media (max-width: 900px) { .landing-hero { grid-template-columns: 1fr 220px; padding: 20px; } .landing-copy h1 { font-size: 42px; } }
+@media (max-width: 620px) { .landing { place-items: start center; } .landing-hero { grid-template-columns: 1fr; gap: 24px; } .landing-copy h1 { font-size: 38px; } .landing-shield { height: 180px; } }

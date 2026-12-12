@@ -12,7 +12,7 @@ import { analyzeMessage, type ScanResult } from './safety'
 import { addDemoActivity, type ActivityRecord } from './demoStore'
 import { useSafetyActivity } from './useSafetyActivity'
 import { extractTextFromImage } from './ocr'
-import { signInWithSupabase, signOutSupabase, signUpWithSupabase, supabaseConfigured, userProfile } from './auth'
+import { signInWithSupabase, signOutSupabase, signUpWithSupabase, supabase, supabaseConfigured, userProfile } from './auth'
 import { AcademyPage, CommunityPage, DigitalArrestPage, EmergencyPage, GuardianPage, GuidedDemoPage, HistoryPage as ActivityHistoryPage, LandingPage, ProductInfoPage, UpiSafetyPage, UrlScannerPage } from './ProductPages'
 
 const API = import.meta.env.VITE_API_URL ? `${import.meta.env.VITE_API_URL.replace(/\/$/, '')}/api` : null
@@ -36,6 +36,34 @@ function RequireAuth() {
   const location = useLocation()
   const token = window.localStorage.getItem('rakshak-auth-token')
   return token ? <Outlet /> : <Navigate to="/login" replace state={{ from: location.pathname }} />
+}
+
+async function syncSupabaseSession(session: { access_token: string; user: Parameters<typeof userProfile>[0] } | null) {
+  if (!session) {
+    window.localStorage.removeItem('rakshak-auth-token')
+    window.localStorage.removeItem('rakshak-user')
+    return
+  }
+  let appToken = session.access_token
+  if (API) {
+    const response = await fetch(`${API}/auth/supabase`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ access_token: session.access_token }) })
+    const data = await response.json().catch(() => null)
+    if (response.ok && data?.token) appToken = data.token
+  }
+  window.localStorage.setItem('rakshak-auth-token', appToken)
+  window.localStorage.setItem('rakshak-user', JSON.stringify(userProfile(session.user)))
+}
+
+function AuthSessionBridge({ children }: { children: React.ReactNode }) {
+  const [ready, setReady] = useState(!supabaseConfigured)
+  useEffect(() => {
+    if (!supabase) return
+    let active = true
+    void supabase.auth.getSession().then(({ data }) => syncSupabaseSession(data.session).catch(() => undefined)).finally(() => { if (active) setReady(true) })
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => { void syncSupabaseSession(session).catch(() => undefined) })
+    return () => { active = false; listener.subscription.unsubscribe() }
+  }, [])
+  return ready ? <>{children}</> : <div className="auth-loading" role="status">Loading your Rakshak session…</div>
 }
 
 function Sidebar({ open, close }: { open: boolean; close: () => void }) {
@@ -317,4 +345,4 @@ function GuidedDemo() {
 
 function Landing() { const navigate=useNavigate(); return <main className="landing"><section className="landing-hero"><div className="landing-copy"><Brand/><span className="landing-kicker">FAMILY CYBER SAFETY</span><h1>Protect the people you love.</h1><p>Screen suspicious messages, pause risky payments, and keep a trusted guardian informed.</p><div className="landing-actions"><button className="primary-btn" onClick={()=>navigate('/login')}>Start protection</button><button className="secondary-btn" onClick={()=>navigate('/scanner')}>Try scam scanner</button></div></div><div className="landing-shield"><ShieldCheck size={86}/><strong>Rakshak shield active</strong><small>Demo security dashboard</small></div></section></main> }
 
-export default function App() { return <BrowserRouter><Shell /></BrowserRouter> }
+export default function App() { return <BrowserRouter><AuthSessionBridge><Shell /></AuthSessionBridge></BrowserRouter> }

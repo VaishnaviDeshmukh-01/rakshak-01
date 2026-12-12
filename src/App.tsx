@@ -9,8 +9,8 @@ import './App.css'
 import './landing.css'
 import './product.css'
 import { analyzeMessage, type ScanResult } from './safety'
-import { addDemoActivity, type ActivityRecord } from './demoStore'
-import { useSafetyActivity } from './useSafetyActivity'
+import { addDemoActivity } from './demoStore'
+import { useSafetyActivityState } from './useSafetyActivity'
 import { extractTextFromImage } from './ocr'
 import { requestPasswordReset, signInWithSupabase, signOutSupabase, signUpWithSupabase, supabase, supabaseConfigured, updatePassword, userProfile } from './auth'
 import { AcademyPage, CommunityPage, DigitalArrestPage, EmergencyPage, GuardianPage, GuidedDemoPage, HistoryPage as ActivityHistoryPage, LandingPage, ProductInfoPage, UpiSafetyPage, UrlScannerPage } from './ProductPages'
@@ -136,7 +136,7 @@ function PageTitle({ eyebrow, title, action }: { eyebrow: string; title: string;
 
 function Dashboard() {
   const navigate = useNavigate()
-  const activity = useDemoActivity()
+  const { activity, status: activityStatus } = useSafetyActivityState()
   const accountApiActive = Boolean(API && window.localStorage.getItem('rakshak-auth-token'))
   const messages = activity.filter(item => item.kind === 'scan')
   const payments = activity.filter(item => item.kind === 'payment')
@@ -162,11 +162,11 @@ function Dashboard() {
     </section>
     <div className="dashboard-grid">
       <section className="panel risk-panel"><div className="panel-heading"><div><span className="section-kicker">WEEKLY SECURITY</span><h2>Risk overview</h2></div><button className="text-btn" onClick={() => navigate('/history')}>View report <ChevronRight size={15} /></button></div>
-        {total ? <div className="chart-wrap"><div className="donut" style={{ background: chartBackground }}><div><strong>{total}</strong><small>Local checks</small></div></div><div className="chart-legend"><Legend color="green" label="Safe" value={String(safe)} /><Legend color="amber" label="Suspicious" value={String(suspicious)} /><Legend color="red" label="Dangerous" value={String(dangerous)} /></div></div> : <div className="empty-dashboard"><ShieldCheck size={24} /><strong>No activity on this device yet</strong><span>Run a demo to populate this overview. No sample statistics are shown as real data.</span><button className="text-btn" onClick={() => navigate('/demo')}>Try a guided demo <ChevronRight size={15} /></button></div>}
+        {total > 0 && activityStatus === 'ready' ? <div className="chart-wrap"><div className="donut" style={{ background: chartBackground }}><div><strong>{total}</strong><small>Recorded checks</small></div></div><div className="chart-legend"><Legend color="green" label="Safe" value={String(safe)} /><Legend color="amber" label="Suspicious" value={String(suspicious)} /><Legend color="red" label="Dangerous" value={String(dangerous)} /></div></div> : <div className="empty-dashboard"><ShieldCheck size={24} /><strong>{activityStatus === 'loading' ? 'Loading account activity…' : activityStatus === 'error' ? 'Activity is temporarily unavailable' : 'No recorded safety checks yet'}</strong><span>{activityStatus === 'loading' ? 'Your saved checks are being loaded.' : activityStatus === 'error' ? 'Rakshak could not load your account data. Try again shortly; no sample statistics are shown.' : 'Complete a safety check to see your real account activity here.'}</span>{activityStatus === 'ready' && <button className="text-btn" onClick={() => navigate('/scanner')}>Check a message <ChevronRight size={15} /></button>}</div>}
       </section>
       <section className="panel alerts-panel"><div className="panel-heading"><div><span className="section-kicker">LOCAL ACTIVITY</span><h2>Recent activity</h2></div><span className="count-badge">{activity.length}</span></div>
         {activity.slice(0, 3).map(item => <AlertItem key={item.id} tone={item.severity === 'high' || item.risk_level === 'Dangerous' ? 'red' : item.risk_level === 'Suspicious' || item.severity === 'medium' ? 'amber' : 'green'} title={item.title} detail={`${item.kind} · ${new Date(item.timestamp).toLocaleString()}`} onClick={() => navigate(item.kind === 'alert' ? '/guardian' : '/history')} />)}
-        {activity.length === 0 && <div className="empty-activity">Your scans, payment checks and family alerts will appear here.</div>}
+        {activity.length === 0 && <div className="empty-activity">{activityStatus === 'loading' ? 'Loading saved activity…' : activityStatus === 'error' ? 'Recent activity could not be loaded. Please try again shortly.' : 'Your scans, payment checks and family alerts will appear here after you use a safety check.'}</div>}
       </section>
     </div>
     <section className="quick-section"><div className="panel-heading"><div><span className="section-kicker">SAFETY TOOLS</span><h2>Quick actions</h2></div></div><div className="quick-grid">
@@ -174,10 +174,6 @@ function Dashboard() {
       <Quick icon={<Link2 />} title="Inspect a URL" detail="Offline structure checks" onClick={() => navigate('/url-scanner')} />
     </div></section>
   </>
-}
-
-function useDemoActivity(): ActivityRecord[] {
-  return useSafetyActivity()
 }
 
 function Metric({ icon, label, value, detail, tone }: { icon: React.ReactNode; label: string; value: string; detail: string; tone: string }) { return <article className="metric"><div className={`metric-icon ${tone}`}>{icon}</div><div><span>{label}</span><strong>{value}</strong><small>{detail}</small></div></article> }
@@ -248,12 +244,13 @@ function Scanner() {
     <PageTitle eyebrow="MESSAGE SAFETY SCREEN · EXPLAINABLE SIGNALS" title="Scam Scanner" />
     <div className="scanner-layout"><section className="panel scanner-input"><div className="input-tabs"><button className="active"><MessageSquare size={16} /> Message</button><button onClick={() => navigate('/url-scanner')}><Link2 size={16} /> URL Scanner</button><label className="input-tab-button"><Image size={16} /> {ocrLoading ? 'Reading…' : 'Upload image'}<input type="file" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" onChange={event => void handleImage(event)} disabled={ocrLoading} /></label></div>
       <label htmlFor="scan-text">Paste suspicious content</label><textarea id="scan-text" value={text} onChange={e => setText(e.target.value)} placeholder="Paste an SMS, WhatsApp message, or financial alert…" />
+      <p className="privacy-note"><LockKeyhole size={13} /> With an account API, submitted text is sent to Rakshak for screening. If the operator enables optional AI, text may also be sent to that provider. OCR stays on this device; the image is not uploaded. Do not paste OTPs, PINs, or passwords.</p>
       <div className="demo-strip"><span>Try a demo</span>{demos.map(([name, value]) => <button key={name} onClick={() => { setText(value); void scan(value) }}>{name}</button>)}</div>
       {ocrStatus && <div className="success-state" role="status">{ocrStatus}{ocrConfidence !== null ? ` OCR confidence: ${Math.round(ocrConfidence)}%.` : ''}</div>}{error && <div className="error-state" role="alert">{error}</div>}<button className="primary-btn full" disabled={loading || ocrLoading || !text.trim()} onClick={() => void scan(text, ocrConfidence === null ? 'text' : 'image')}>{loading ? 'Analyzing…' : 'Analyze for scams'}<ShieldCheck size={17} /></button>
       <small className="privacy-note"><LockKeyhole size={13} /> Image OCR runs in this browser. Rakshak stores derived safety results, not the uploaded image or raw message.</small>
     </section><section className="panel result-panel"><div className="panel-heading"><h2>Analysis</h2><span className="demo-tag">{analysisMode}</span></div>
       {!result ? <div className="empty-result"><div className="empty-ring"><ShieldCheck /></div><h3>Ready to scan</h3><p>Paste content or choose a scenario to inspect risk indicators.</p></div> : <Result result={result} />}
-      {result && result.risk_level !== 'Safe' && <button className="primary-btn full" onClick={() => navigate('/upi', { state: { value: 'upi://pay?pa=verify-now@upi&pn=Unfamiliar%20Recipient&am=25000', recipientName: 'Unfamiliar recipient', amount: 25000, recipientFamiliar: false, communityReported: false } })}>Continue to payment safety <ChevronRight size={16} /></button>}
+      {result && result.risk_level !== 'Safe' && <button className="primary-btn full" onClick={() => navigate('/upi', { state: { value: 'upi://pay?pa=verify-now@upi&pn=Unfamiliar%20Recipient&am=25000', recipientName: 'Unfamiliar recipient', amount: 25000, recipientFamiliar: false } })}>Continue to payment safety <ChevronRight size={16} /></button>}
     </section></div>
   </>
 }

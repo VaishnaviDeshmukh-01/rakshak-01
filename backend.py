@@ -10,18 +10,37 @@ from typing import Literal
 from urllib.parse import parse_qs, urlparse
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 import httpx
 
-from storage import accept_family_invitation, create_auth_session, create_community_report, create_family_invitation, create_user, delete_safety_event, engine, get_analytics, get_user_by_email, get_user_for_session, linked_user_ids, list_community_reports, list_family_links, list_safety_events, record_safety_event, remove_family_link, revoke_auth_session, set_safety_event_read, update_family_invitation
+from storage import accept_family_invitation, create_auth_session, create_community_report, create_family_invitation, create_user, delete_safety_event, engine, get_analytics, get_user_by_id, get_user_for_session, linked_user_ids, list_community_reports, list_family_links, list_safety_events, record_safety_event, remove_family_link, revoke_auth_session, set_safety_event_read, update_family_invitation, user_email_exists
 
 app = FastAPI(title="Rakshak API", version="1.0.0")
 bearer_scheme = HTTPBearer(auto_error=False)
 allowed_origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if origin.strip()]
-app.add_middleware(CORSMiddleware, allow_origins=allowed_origins, allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=allowed_origins, allow_credentials=False, allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"], allow_headers=["Authorization", "Content-Type"], max_age=600)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_without_submitted_values(request: Request, exc: RequestValidationError):
+    # Pydantic's default error payload may echo invalid request values, including pasted content.
+    errors = [{"loc": error.get("loc", []), "msg": error.get("msg", "Invalid value"), "type": error.get("type", "value_error")} for error in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": errors})
+
+
+@app.middleware("http")
+async def set_security_headers(request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
 
 reports: list[dict] = []
 scans: list[dict] = []
@@ -39,17 +58,10 @@ class UpiRequest(BaseModel):
     recipient_name: str | None = Field(default=None, max_length=120)
     amount: float | None = Field(default=None, ge=0, le=10000000)
     recipient_familiar: bool | None = None
-    community_reported: bool = False
 
 class ReportRequest(BaseModel):
     kind: Literal["upi", "phone", "url"]
     value: str = Field(min_length=2, max_length=500)
-
-class AuthRequest(BaseModel):
-    name: str = Field(default="", max_length=100)
-    email: str = Field(min_length=3, max_length=254)
-    password: str = Field(min_length=8, max_length=128)
-    role: Literal["Parent", "Guardian"] = "Parent"
 
 class SupabaseExchangeRequest(BaseModel):
     access_token: str = Field(min_length=20, max_length=10000)
@@ -214,7 +226,11 @@ def detect_scam(text: str, media_type: str) -> dict:
     else:
         score = min(100, score)
         level = "Dangerous" if score >= 65 else "Suspicious" if score >= 30 else "Safe"
-        evidence_text = ", ".join(dict.fromkeys(evidence)) or "coercive or unusual wording"
+        # Avoid echoing submitted URLs or private message text into persisted summaries.
+        safe_evidence = [item for item in evidence if not re.match(r"(?:https?://|www\.)", item, re.IGNORECASE)]
+        if link_match:
+            safe_evidence.append("an unverified link")
+        evidence_text = ", ".join(dict.fromkeys(safe_evidence)) or "coercive or unusual wording"
         explanation = f"The message contains indicators such as {evidence_text}. These patterns can be used to pressure people into sharing information or sending money. This screening is not a guarantee."
 
     risk_tier = "Critical" if score >= 85 else "High" if score >= 65 else "Medium" if score >= 30 else "Low"
@@ -307,29 +323,6 @@ async def apply_optional_ai_layer(text: str, result: dict) -> dict:
         result["ai_second_opinion"] = {"configured": True, "available": False, "summary": "The optional AI second opinion was unavailable; explainable rules were used."}
     return result
 
-@app.post("/api/auth/register")
-def register(payload: AuthRequest):
-    email = normalize_email(payload.email)
-    if get_user_by_email(email):
-        raise HTTPException(status_code=409, detail="An account with this email already exists.")
-    password_hash, salt = hash_password(payload.password)
-    user_id = f"user-{secrets.token_urlsafe(18)}"
-    user = create_user(email, payload.name.strip() or email.split("@")[0], payload.role, password_hash, salt, user_id)
-    return {"token": issue_session(user_id), "user": user}
-
-@app.post("/api/auth/login")
-def login(payload: AuthRequest):
-    email = normalize_email(payload.email)
-    user = get_user_by_email(email)
-    if not user:
-        raise HTTPException(status_code=401, detail="Invalid demo account details.")
-    password_hash, _ = hash_password(payload.password, user["salt"])
-    if not secrets.compare_digest(password_hash, user["password_hash"]):
-        raise HTTPException(status_code=401, detail="Invalid demo account details.")
-    safe_user = {key: user[key] for key in ("id", "name", "email", "role")}
-    return {"token": issue_session(user["id"]), "user": safe_user}
-
-
 @app.post("/api/auth/supabase")
 def exchange_supabase_session(payload: SupabaseExchangeRequest):
     """Exchange a verified Supabase access token for Rakshak API session scope."""
@@ -347,10 +340,16 @@ def exchange_supabase_session(payload: SupabaseExchangeRequest):
     metadata = identity.get("user_metadata") or {}
     name = str(metadata.get("name") or email.split("@")[0])[:100]
     role = metadata.get("role") if metadata.get("role") in {"Parent", "Guardian"} else "Parent"
-    user = get_user_by_email(email)
+    identity_id = str(identity.get("id", "")).strip()
+    if not identity_id:
+        raise HTTPException(status_code=401, detail="Supabase returned an invalid account identity.")
+    user_id = f"supabase-{identity_id}"
+    user = get_user_by_id(user_id)
     if user is None:
+        if user_email_exists(email):
+            raise HTTPException(status_code=409, detail="This email is attached to a legacy account. Contact support to link it safely.")
         password_hash, salt = hash_password(secrets.token_urlsafe(32))
-        user = create_user(email, name, role, password_hash, salt, f"supabase-{identity.get('id', secrets.token_urlsafe(18))}")
+        user = create_user(email, name, role, password_hash, salt, user_id)
     safe_user = {key: user[key] for key in ("id", "name", "email", "role")}
     return {"token": issue_session(user["id"]), "user": safe_user}
 
@@ -547,9 +546,6 @@ def check_upi(payload: UpiRequest, user: dict = Depends(require_user)):
     if payload.recipient_familiar is False:
         score += 18
         red_flags.append("Recipient is marked as unfamiliar")
-    if payload.community_reported:
-        score += 65
-        red_flags.append("This recipient is flagged by community reports")
     if amount_value is not None and amount_value >= 100000:
         score += 30
         red_flags.append("Very large payment amount: verify independently")
@@ -585,7 +581,6 @@ def check_upi(payload: UpiRequest, user: dict = Depends(require_user)):
         "upi_id": upi_id,
         "amount": f"{amount_value:g}" if amount_value is not None else None,
         "recipient_familiar": payload.recipient_familiar,
-        "community_reported": payload.community_reported,
         "risk_score": score,
         "risk_level": level,
         "risk_tier": risk_tier,

@@ -45,7 +45,6 @@ export type PaymentInput = {
   recipientName?: string
   amount?: number
   recipientFamiliar: boolean
-  communityReported: boolean
 }
 
 export type PaymentResult = ExplainableResult & {
@@ -53,7 +52,6 @@ export type PaymentResult = ExplainableResult & {
   upi_id: string | null
   amount: string | null
   recipient_familiar: boolean
-  community_reported: boolean
   red_flags: string[]
   next_steps: string[]
 }
@@ -328,7 +326,6 @@ export function checkPayment(input: PaymentInput): PaymentResult {
 
   if (upiId && !validVpa(upiId)) findings.push({ code: 'invalid-vpa-format', title: 'UPI ID format looks unusual', explanation: 'This value does not match a common UPI ID structure. A format match would still not verify that the account exists or belongs to the named person.', severity: 'medium', points: 22, evidence: upiId.slice(0, 100) })
   if (upiId && validVpa(upiId) && !input.recipientFamiliar) findings.push({ code: 'new-recipient', title: 'Recipient is marked as unfamiliar', explanation: 'You marked this recipient as unfamiliar. Verify the exact handle and name in your trusted payment app before proceeding.', severity: 'medium', points: 14 })
-  if (input.communityReported) findings.push({ code: 'community-indicator', title: 'User marked this recipient as community-reported', explanation: 'This report was selected in the form and has not been independently verified by Rakshak.', severity: 'high', points: 42 })
   if (amount !== undefined && amount >= 100000) findings.push({ code: 'very-large-amount', title: 'Very large payment amount', explanation: 'The amount is high enough to merit a separate recipient and purpose check before approval.', severity: 'medium', points: 24, evidence: String(amount) })
   else if (amount !== undefined && amount >= 25000) findings.push({ code: 'large-amount', title: 'Large payment amount', explanation: 'The amount is above a review threshold. This is context only, not evidence that the payment is fraudulent.', severity: 'low', points: 12, evidence: String(amount) })
   if (hasTerm(raw.toLowerCase(), ['refund', 'lottery', 'police', 'reward', 'verify', 'electricity', 'reconnect', 'disconnect'])) {
@@ -346,7 +343,6 @@ export function checkPayment(input: PaymentInput): PaymentResult {
     upi_id: upiId,
     amount: amount === undefined ? null : String(amount),
     recipient_familiar: input.recipientFamiliar,
-    community_reported: input.communityReported,
     red_flags: unique.map(finding => finding.title),
     next_steps: summary.risk_tier === 'High' || summary.risk_tier === 'Critical'
       ? ['Do not approve this request yet. Verify the recipient and purpose through a separate trusted channel.', 'Never share your UPI PIN, OTP, or password.']

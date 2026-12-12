@@ -42,15 +42,19 @@ function asActivity(event: StoredEvent): ActivityRecord {
   }
 }
 
-export function useSafetyActivity(): ActivityRecord[] {
+export type ActivityLoadStatus = 'loading' | 'ready' | 'error'
+
+export function useSafetyActivityState(): { activity: ActivityRecord[]; status: ActivityLoadStatus } {
   const accountMode = Boolean(API_ORIGIN && window.localStorage.getItem('rakshak-auth-token'))
   const [activity, setActivity] = useState<ActivityRecord[]>(() => accountMode ? [] : getDemoActivity())
+  const [status, setStatus] = useState<ActivityLoadStatus>(() => accountMode ? 'loading' : 'ready')
 
   useEffect(() => {
     let active = true
     const refresh = async () => {
       if (!API_ORIGIN) {
         setActivity(getDemoActivity())
+        setStatus('ready')
         return
       }
       try {
@@ -71,9 +75,15 @@ export function useSafetyActivity(): ActivityRecord[] {
           detail: `${report.kind}: ${report.value} · ${report.count} report(s) from you`,
           timestamp: report.created_at,
         }))
-        if (active) setActivity([...history.events.map(asActivity), ...reportEvents].sort((a, b) => b.timestamp.localeCompare(a.timestamp)))
+        if (active) {
+          setActivity([...history.events.map(asActivity), ...reportEvents].sort((a, b) => b.timestamp.localeCompare(a.timestamp)))
+          setStatus('ready')
+        }
       } catch {
-        if (active) setActivity(accountMode ? [] : getDemoActivity())
+        if (active) {
+          setActivity(accountMode ? [] : getDemoActivity())
+          setStatus(accountMode ? 'error' : 'ready')
+        }
       }
     }
     void refresh()
@@ -86,5 +96,9 @@ export function useSafetyActivity(): ActivityRecord[] {
     }
   }, [accountMode])
 
-  return activity
+  return { activity, status }
+}
+
+export function useSafetyActivity(): ActivityRecord[] {
+  return useSafetyActivityState().activity
 }

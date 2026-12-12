@@ -1,6 +1,15 @@
 # Rakshak production roadmap
 
-Rakshak currently runs as a Vite/React frontend with a FastAPI service. The first production sprint keeps that working deployment shape and adds capabilities behind explicit contracts; a Next.js rewrite can be evaluated later, but is not required to make the safety flow reliable.
+Rakshak runs as a Vite/React frontend with a FastAPI service. This roadmap records implemented behavior and remaining production work; it does not imply that external hosting credentials are configured or that the live deployment has been end-to-end verified.
+
+## Implemented in the current repository
+
+- Supabase email/password authentication is the only account credential flow. The API verifies Supabase access tokens and binds local account records to the immutable Supabase user ID. Legacy email collisions fail closed and need a deliberate account migration.
+- Authenticated family invitations use one-time codes, email matching, role checks, seven-day expiry, rejection, revocation, and connected-member removal. Codes must be shared privately; email delivery is not configured.
+- High-risk screens generate derived alerts for the initiating account and connected family accounts. Alert inbox data is persisted and the UI polls for updates; push notifications are not configured.
+- Message OCR uses Tesseract.js in the browser. Scan history stores derived indicators; it does not retain the image or original text. Exact matched URLs are not included in the persisted explanation.
+- URL screening is structural only and never opens a submitted address. No live reputation provider is configured.
+- UPI screening is contextual only. There is no bank/recipient verification or live community-reputation feed.
 
 ## Highest-impact first sprint
 
@@ -23,7 +32,7 @@ Rakshak currently runs as a Vite/React frontend with a FastAPI service. The firs
 ## Architecture
 
 ```text
-Browser (React/Vite PWA)
+Browser (React/Vite web app)
   ├─ text / URL / UPI input
   ├─ screenshot -> Tesseract.js (local OCR) -> extracted text
   ├─ local explainable rules (offline fallback)
@@ -35,7 +44,7 @@ FastAPI service
   ├─ optional AI second opinion (explicit endpoint/key only)
   ├─ auth sessions and family-link authorization
   ├─ account-scoped history and alert fan-out
-  └─ SQLite locally / PostgreSQL for hosted deployment
+  └─ SQLite locally / PostgreSQL for hosted deployment (SQLite is rejected in production)
        |
        └─ future: FCM/Web Push worker; optional WhatsApp/Telegram adapter
 ```
@@ -54,11 +63,12 @@ auth_sessions
 family_links
   id PK, owner_id FK -> user_accounts.id, member_id FK -> user_accounts.id NULL,
   invited_email, invited_name, role, status, invite_token_hash UNIQUE,
-  created_at, accepted_at
+  created_at, accepted_at, expires_at
 
 safety_events
   id PK, owner_id FK-like account scope, event_type, title, risk_score,
-  risk_level, risk_tier, severity, findings_json, explanation, created_at
+  risk_level, risk_tier, severity, is_read, source_event_id,
+  findings_json, explanation, created_at
 
 community_reports
   id PK, owner_id, kind, value, count, created_at
@@ -70,13 +80,13 @@ community_reports
 
 1. Deploy this sprint with `DATABASE_URL` pointing to the existing SQLite file; SQLAlchemy creates `family_links` without deleting existing account/history data.
 2. For hosted use, migrate to managed PostgreSQL, configure exact `CORS_ORIGINS`, HTTPS, backups, rate limits, and secret storage.
-3. Keep local-only mode available when no API token exists. It is explicitly labeled as local fallback and cannot claim cross-device delivery.
+3. Keep the clearly limited local demo available when production account services are unavailable. It cannot access protected account routes or claim cross-device delivery.
 4. Add a background notification worker using the alert ID and recipient account IDs. The worker must not receive raw scan content.
 5. Add verified email/phone OTP or magic-link auth, session rotation, device management, abuse controls, and an audit log before broad public launch.
 
 ## Later production phases
 
-- **Phase 2:** FCM/Web Push subscriptions, notification preferences, guardian acknowledgement, Hindi UI for scanner/alerts/emergency flows, and PWA share-target installation testing.
+- **Phase 2:** Verified email delivery for invitations, FCM/Web Push subscriptions, notification preferences, guardian acknowledgement, Hindi UI for scanner/alerts/emergency flows, and PWA/share-target implementation and installation testing.
 - **Phase 3:** URL reputation provider with cache and explicit provider provenance; never imply that a live lookup is available when it is not.
 - **Phase 4:** calibrated AI evaluation set for Indian scam patterns, red-team testing, rate limits, observability, model/version logging, and human review of high-impact copy.
 

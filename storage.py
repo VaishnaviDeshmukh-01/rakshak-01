@@ -4,6 +4,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine, func, inspect, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./rakshak.db")
@@ -136,10 +137,19 @@ def record_safety_event(event_type: str, result: dict, owner_id: str, source_eve
         is_read=bool(result.get("is_read", False)),
         source_event_id=source_event_id,
     )
-    with SessionLocal() as session:
-        session.add(event)
-        session.commit()
-        session.refresh(event)
+    try:
+        with SessionLocal() as session:
+            session.add(event)
+            session.commit()
+            session.refresh(event)
+    except IntegrityError:
+        if not source_event_id:
+            raise
+        with SessionLocal() as session:
+            existing = session.scalar(select(SafetyEvent).where(SafetyEvent.owner_id == owner_id, SafetyEvent.source_event_id == source_event_id))
+            if existing is None:
+                raise
+            return serialize_event(existing)
     return serialize_event(event)
 
 
@@ -311,12 +321,17 @@ def linked_user_ids(user_id: str) -> list[str]:
         return list(dict.fromkeys([user_id] + [link.member_id if link.owner_id == user_id else link.owner_id for link in links if link.member_id or link.owner_id]))
 
 
-def get_user_by_email(email: str) -> dict | None:
+def get_user_by_id(user_id: str) -> dict | None:
     with SessionLocal() as session:
-        user = session.scalar(select(UserAccount).where(UserAccount.email == email))
+        user = session.get(UserAccount, user_id)
         if user is None:
             return None
-        return {"id": user.id, "name": user.name, "email": user.email, "role": user.role, "password_hash": user.password_hash, "salt": user.password_salt}
+        return {"id": user.id, "name": user.name, "email": user.email, "role": user.role}
+
+
+def user_email_exists(email: str) -> bool:
+    with SessionLocal() as session:
+        return session.scalar(select(UserAccount.id).where(UserAccount.email == email).limit(1)) is not None
 
 
 def create_user(email: str, name: str, role: str, password_hash: str, password_salt: str, user_id: str) -> dict:

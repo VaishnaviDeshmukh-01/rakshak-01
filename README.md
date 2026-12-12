@@ -20,12 +20,12 @@ py -m pip install -r requirements.txt
 py -m uvicorn backend:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Open `http://localhost:5173`. For a real account flow, configure the Supabase variables below in the frontend and API environments. The existing FastAPI account flow remains available when only `VITE_API_URL` is configured.
+Open `http://localhost:5173`. Account creation and login use Supabase Auth; the FastAPI API validates Supabase access tokens and issues short-lived API sessions for family links and saved activity. The API does not provide a second password registration/login flow.
 
 ### Enable real authentication
 
 1. Create a Supabase project and enable Email/password under **Authentication → Providers**.
-2. For a frictionless first release, disable email confirmation while testing, or keep it enabled and configure the Supabase confirmation redirect to the Vercel origin.
+2. Keep email confirmation enabled for production and configure Supabase confirmation/password-reset redirects to the Vercel origin. Disable confirmation only in a non-production test project.
 3. In Vercel, set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` to the Supabase project URL and public anon key. Also set `VITE_API_URL` to the deployed FastAPI origin.
 4. In Render, set `SUPABASE_URL` and `SUPABASE_ANON_KEY` to the same public project values, plus `CORS_ORIGINS=https://rakshak-01.vercel.app`.
 5. Redeploy both services. Sign-up stores the selected Parent/Guardian role in Supabase metadata, then exchanges the verified Supabase session for a Rakshak API session so account history and family links remain scoped.
@@ -55,7 +55,7 @@ The React frontend can be hosted on Vercel. The FastAPI backend must be hosted s
 
 ### Demo limitations before public use
 
-The API persists user accounts, hashed expiring sessions, derived scan summaries, and private per-account indicator reports in SQLite or PostgreSQL. Raw message text and complete submitted URLs are not stored in scan history. Community indicators are private to the submitting account; there is no shared public threat feed. Sample family members and family invitations are demo-only.
+The API persists account profiles, hashed expiring API sessions, derived scan summaries, family links, alerts, and private per-account indicator reports in SQLite locally or PostgreSQL when configured. Raw message text and submitted URLs are not intentionally stored in scan history. Community indicator reports are private to the submitting account; there is no shared public threat feed. Family invitations require authenticated accounts and one-time codes, but are not emailed automatically; users must share the code privately.
 
 For a public production service, use managed PostgreSQL with backups, configure HTTPS and exact CORS origins, add rate limiting and abuse monitoring, and review account recovery and session controls. Do not enter OTPs, UPI PINs, passwords, or other banking credentials. Do not treat the scores as confirmation that a transaction or website is malicious or safe.
 
@@ -76,6 +76,6 @@ py -m pytest -q
 
 When `VITE_API_URL` is unset, the frontend uses a transparent local rule-based screening demo and stores demo activity in this browser's local storage. This lets the guided message → payment pause → guardian alert scenario run without an API. That activity does not sync across devices. The URL scanner inspects URL structure only, never opens a link, and does not check TLS certificates or a live threat feed.
 
-Setting `VITE_API_URL` enables the FastAPI service, including token-authenticated, account-scoped history and private reports. Setting the Supabase variables enables persistent email/password authentication; the API verifies the Supabase session through the Supabase Auth user endpoint before issuing its own scoped session. Rate limiting and external threat-intelligence checks are not configured.
+Setting `VITE_API_URL` enables the FastAPI service, including token-authenticated, account-scoped history, family links, and alerts. Setting the Supabase variables enables email/password authentication; the API verifies the Supabase session through the Supabase Auth user endpoint before issuing its own scoped session, bound to the provider's immutable user ID. Rate limiting, email delivery for family invites, push notifications, and external threat-intelligence checks are not configured.
 
 Rakshak provides screening and educational guidance. It does not guarantee scam detection, verify a UPI recipient, intercept or freeze real payments, or provide forensic deepfake verification.

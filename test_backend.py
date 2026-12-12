@@ -1,25 +1,37 @@
 from fastapi.testclient import TestClient
-from backend import app
+import backend as backend_module
+from backend import app, hash_password, issue_session
+from storage import create_user
 from uuid import uuid4
 
 client = TestClient(app)
 
 
+def account(role='Parent', email=None):
+    email = email or f'test-{uuid4().hex}@example.test'
+    password_hash, salt = hash_password('test-only-placeholder-password')
+    user_id = f'test-{uuid4()}'
+    create_user(email, 'Test User', role, password_hash, salt, user_id)
+    return {'Authorization': f'Bearer {issue_session(user_id)}'}
+
+
 def auth_headers():
-    response = client.post('/api/auth/register', json={
-        'name': 'Test User',
-        'email': f'test-{uuid4().hex}@example.test',
-        'password': 'test-password-123',
-        'role': 'Parent',
-    })
-    assert response.status_code == 200
-    return {'Authorization': f"Bearer {response.json()['token']}"}
+    return account()
 
 
 def test_health():
     response = client.get('/api/health')
     assert response.status_code == 200
     assert response.json()['status'] == 'ok'
+    assert response.headers['cache-control'] == 'no-store'
+    assert response.headers['x-content-type-options'] == 'nosniff'
+
+
+def test_validation_errors_never_echo_private_request_content():
+    private_text = 'private-marker-' + ('do-not-echo-' * 1000)
+    response = client.post('/api/scans', json={'text': private_text, 'media_type': 'text'}, headers=auth_headers())
+    assert response.status_code == 422
+    assert 'private-marker' not in response.text
 
 
 def test_digital_arrest_detection():
@@ -48,25 +60,62 @@ def test_duplicate_report_is_counted_not_duplicated():
     assert second.json()['count'] == 2
 
 
-def test_registration_login_and_role():
-    email = f"asha-{uuid4().hex}@example.test"
-    registration = client.post('/api/auth/register', json={
-        'name': 'Asha Sharma',
-        'email': email,
-        'password': 'secure-demo-password',
-        'role': 'Guardian',
-    })
-    assert registration.status_code == 200
-    body = registration.json()
-    assert body['user']['role'] == 'Guardian'
-    assert body['token']
+def test_api_does_not_expose_a_second_password_authentication_system():
+    assert client.post('/api/auth/register', json={'email': 'nobody@example.test', 'password': 'does-not-create-account'}).status_code == 404
+    assert client.post('/api/auth/login', json={'email': 'nobody@example.test', 'password': 'does-not-login'}).status_code == 404
 
-    login = client.post('/api/auth/login', json={
-        'email': email,
-        'password': 'secure-demo-password',
-        'role': 'Guardian',
-    })
-    assert login.status_code == 200
+
+def test_session_logout_revokes_api_access():
+    headers = auth_headers()
+    assert client.get('/api/history', headers=headers).status_code == 200
+    assert client.post('/api/auth/logout', headers=headers).status_code == 200
+    assert client.get('/api/history', headers=headers).status_code == 401
+
+
+def test_supabase_exchange_is_bound_to_provider_user_id(monkeypatch):
+    email = f'auth-{uuid4().hex}@example.test'
+    provider_id = str(uuid4())
+    password_hash, salt = hash_password('test-only-placeholder-password')
+    legacy_id = f'test-{uuid4()}'
+    create_user(email, 'Legacy User', 'Parent', password_hash, salt, legacy_id)
+    monkeypatch.setenv('SUPABASE_URL', 'https://auth.example.test')
+    monkeypatch.setenv('SUPABASE_ANON_KEY', 'public-anon-test-key')
+
+    class ProviderResponse:
+        def raise_for_status(self):
+            return None
+
+        @staticmethod
+        def json():
+            return {'id': provider_id, 'email': email, 'user_metadata': {'name': 'Verified User', 'role': 'Guardian'}}
+
+    monkeypatch.setattr(backend_module.httpx, 'get', lambda *args, **kwargs: ProviderResponse())
+    response = client.post('/api/auth/supabase', json={'access_token': 'x' * 40})
+    assert response.status_code == 409
+    assert 'link it safely' in response.json()['detail']
+
+
+def test_supabase_exchange_uses_the_matching_provider_identity(monkeypatch):
+    email = f'provider-{uuid4().hex}@example.test'
+    provider_id = str(uuid4())
+    password_hash, salt = hash_password('test-only-placeholder-password')
+    create_user(email, 'Provider User', 'Guardian', password_hash, salt, f'supabase-{provider_id}')
+    monkeypatch.setenv('SUPABASE_URL', 'https://auth.example.test')
+    monkeypatch.setenv('SUPABASE_ANON_KEY', 'public-anon-test-key')
+
+    class ProviderResponse:
+        def raise_for_status(self):
+            return None
+
+        @staticmethod
+        def json():
+            return {'id': provider_id, 'email': email, 'user_metadata': {'name': 'Provider User', 'role': 'Guardian'}}
+
+    monkeypatch.setattr(backend_module.httpx, 'get', lambda *args, **kwargs: ProviderResponse())
+    response = client.post('/api/auth/supabase', json={'access_token': 'x' * 40})
+    assert response.status_code == 200
+    assert response.json()['user']['id'] == f'supabase-{provider_id}'
+    assert client.get('/api/history', headers={'Authorization': f"Bearer {response.json()['token']}"}).status_code == 200
 
 
 def test_family_invitation_is_pending():
@@ -80,8 +129,7 @@ def test_family_link_fan_outs_alerts_to_connected_account():
     owner_headers = auth_headers()
     guardian_email = f'linked-{uuid4().hex}@example.test'
     invitation = client.post('/api/family/invitations', json={'name': 'Linked Guardian', 'email': guardian_email}, headers=owner_headers).json()
-    guardian = client.post('/api/auth/register', json={'name': 'Linked Guardian', 'email': guardian_email, 'password': 'linked-password-123', 'role': 'Guardian'})
-    guardian_headers = {'Authorization': f"Bearer {guardian.json()['token']}"}
+    guardian_headers = account('Guardian', guardian_email)
     accepted = client.post('/api/family/invitations/accept', json={'token': invitation['invite_token']}, headers=guardian_headers)
     assert accepted.status_code == 200
     assert accepted.json()['status'] == 'Connected'
@@ -97,8 +145,7 @@ def test_high_risk_scan_automatically_creates_privacy_preserving_family_alert():
     owner_headers = auth_headers()
     guardian_email = f'auto-alert-{uuid4().hex}@example.test'
     invitation = client.post('/api/family/invitations', json={'name': 'Linked Guardian', 'email': guardian_email}, headers=owner_headers).json()
-    guardian = client.post('/api/auth/register', json={'name': 'Linked Guardian', 'email': guardian_email, 'password': 'linked-password-123', 'role': 'Guardian'})
-    guardian_headers = {'Authorization': f"Bearer {guardian.json()['token']}"}
+    guardian_headers = account('Guardian', guardian_email)
     assert client.post('/api/family/invitations/accept', json={'token': invitation['invite_token']}, headers=guardian_headers).status_code == 200
 
     raw_message = 'CBI police is arresting you. Stay on video call and transfer money immediately. private-original-marker'
@@ -114,8 +161,7 @@ def test_family_invite_reject_and_revoke_are_authorized():
     owner_headers = auth_headers()
     pending_email = f'reject-{uuid4().hex}@example.test'
     pending = client.post('/api/family/invitations', json={'name': 'Invitee', 'email': pending_email}, headers=owner_headers).json()
-    invitee = client.post('/api/auth/register', json={'name': 'Invitee', 'email': pending_email, 'password': 'linked-password-123', 'role': 'Guardian'}).json()
-    invitee_headers = {'Authorization': f"Bearer {invitee['token']}"}
+    invitee_headers = account('Guardian', pending_email)
     rejected = client.post('/api/family/invitations/reject', json={'token': pending['invite_token']}, headers=invitee_headers)
     assert rejected.status_code == 200
     assert client.post('/api/family/invitations/accept', json={'token': pending['invite_token']}, headers=invitee_headers).status_code == 400
@@ -155,8 +201,7 @@ def test_high_risk_upi_check_creates_alert_for_sender_and_connected_guardian():
     owner_headers = auth_headers()
     guardian_email = f'upi-alert-{uuid4().hex}@example.test'
     invite = client.post('/api/family/invitations', json={'name': 'Guardian', 'email': guardian_email}, headers=owner_headers).json()
-    guardian = client.post('/api/auth/register', json={'name': 'Guardian', 'email': guardian_email, 'password': 'linked-password-123', 'role': 'Guardian'}).json()
-    guardian_headers = {'Authorization': f"Bearer {guardian['token']}"}
+    guardian_headers = account('Guardian', guardian_email)
     assert client.post('/api/family/invitations/accept', json={'token': invite['invite_token']}, headers=guardian_headers).status_code == 200
     payment = client.post('/api/upi/check', json={'value': 'upi://pay?pa=unknown%40upi&pn=Unknown&am=50000&tn=urgent%20refund%20fee', 'recipient_familiar': False}, headers=owner_headers)
     assert payment.status_code == 200
@@ -196,16 +241,16 @@ def test_electricity_bill_link_flags_disconnect_and_payment_context():
     assert 'Unverified link included in the message' in data['red_flags']
 
 
-def test_upi_check_uses_explicit_familiarity_and_community_inputs():
+def test_upi_check_does_not_invent_a_community_reputation_signal():
     response = client.post('/api/upi/check', json={
         'value': 'upi://pay?pa=unknown@upi&pn=Unknown&am=50000',
         'recipient_familiar': False,
         'community_reported': True,
     }, headers=auth_headers())
     data = response.json()
-    assert data['risk_level'] == 'Dangerous'
-    assert data['community_reported'] is True
-    assert 'This recipient is flagged by community reports' in data['red_flags']
+    assert data['risk_level'] == 'Suspicious'
+    assert 'community_reported' not in data
+    assert all('community' not in flag.lower() for flag in data['red_flags'])
 
 
 def test_image_analysis_accepts_ocr_text_without_storing_the_image():
@@ -215,7 +260,7 @@ def test_image_analysis_accepts_ocr_text_without_storing_the_image():
 
 
 def test_scan_history_persists_summary_without_raw_message():
-    raw_message = 'Urgent transfer now; account verification marker-private-content'
+    raw_message = 'Urgent transfer now; account verification marker-private-content https://private.example/token?otp=123456'
     headers = auth_headers()
     scan = client.post('/api/scans', json={'text': raw_message, 'media_type': 'text'}, headers=headers)
     history = client.get('/api/history', headers=headers).json()['events']
@@ -225,6 +270,8 @@ def test_scan_history_persists_summary_without_raw_message():
     assert history[0]['event_type'] == 'message'
     assert history[0]['risk_score'] == scan.json()['risk_score']
     assert raw_message not in str(history)
+    assert 'private.example' not in str(history)
+    assert '123456' not in str(history)
     assert analytics['total_scans'] == analytics['dangerous'] + analytics['suspicious'] + analytics['safe']
 
 

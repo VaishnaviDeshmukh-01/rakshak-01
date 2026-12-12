@@ -1,7 +1,7 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { ArrowRight, Check, Eye, EyeOff, LockKeyhole, Mail, ShieldCheck, Users } from 'lucide-react'
-import { API_BASE, authenticateWithApi } from '../api'
+import { API_BASE, authenticateWithApi, getAuthToken, getStoredUser, subscribeAuthChange } from '../api'
 import {
   requestPasswordReset, signInWithSupabase, signUpWithSupabase,
   supabaseConfigured, syncSupabaseSession, updatePassword,
@@ -44,6 +44,12 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
     !resetDismissed &&
     (new URLSearchParams(location.search).has('reset') ||
       window.sessionStorage.getItem('rakshak-password-recovery') === '1')
+
+  useEffect(() => subscribeAuthChange(() => {
+    if (getAuthToken() && getStoredUser()) {
+      navigate('/dashboard', { replace: true })
+    }
+  }), [navigate])
 
   const usesSupabase = supabaseConfigured
   const pwAnalysis = analyzePasswordStrength(password, { name, email })
@@ -131,7 +137,7 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
           password,
           ...(mode === 'register' ? { name: name.trim(), role } : {}),
         })
-        navigate(routeState?.from || '/dashboard', { replace: true })
+        navigate('/dashboard', { replace: true })
         return
       }
       const result = mode === 'login'
@@ -166,8 +172,7 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
         throw new Error('Sign-in did not return an active session. Verify your email address and try again.')
       }
       await syncSupabaseSession(result.data.session)
-      const destination = routeState?.from || '/dashboard'
-      navigate(destination, { replace: true })
+      navigate('/dashboard', { replace: true })
     } catch (err) {
       setError(readableAuthError(err))
     } finally {

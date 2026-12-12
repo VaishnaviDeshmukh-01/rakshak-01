@@ -232,16 +232,6 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
                   : 'Register to persist scan reports, security scores, and guardian alerts.'}
           </p>
 
-          {!API_BASE && !recoveryMode && !resetMode && (
-            <div className="local-disclaimer">
-              {'Rakshak account service (VITE_API_URL) is not configured in this deployment. You can still explore the '}
-              <button type="button" className="inline-link" onClick={() => navigate('/demo')}>
-                guided local demo
-              </button>
-              .
-            </div>
-          )}
-
           {!recoveryMode && !resetMode && (
             <div className="auth-mode-switch" role="tablist" aria-label="Account access">
               <button

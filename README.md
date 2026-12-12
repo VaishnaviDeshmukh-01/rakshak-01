@@ -1,8 +1,8 @@
-# Rakshak – Family Cyber Safety Shield
+# Rakshak – Cybersecurity & Family Protection Platform
 
 Repository: `VaishnaviDeshmukh-01/rakshak-01`.
 
-A hackathon-ready family cybersecurity demo for scam-message analysis, UPI payment screening, digital-arrest guidance, community warnings, and guardian alerts.
+A full-stack cybersecurity and family protection SaaS platform featuring an SSRF-protected Website Security Scanner, Scam Message & OCR Scanner, Phishing URL Detector, UPI Safety Checker, 100% local Password Strength Checker, Digital Arrest Safety Mode, Threat Indicator Log, Cyber Academy, and Family Guardian Alerts.
 
 ## Run locally
 
@@ -27,10 +27,10 @@ Open `http://localhost:5173`. Account creation and login use Supabase Auth; the 
 1. Create a Supabase project and enable Email/password under **Authentication → Providers**.
 2. Keep email confirmation enabled for production and configure Supabase confirmation/password-reset redirects to the Vercel origin. Disable confirmation only in a non-production test project.
 3. In Vercel, set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` to the Supabase project URL and public anon key. Also set `VITE_API_URL` to the deployed FastAPI origin.
-4. In Render, set `SUPABASE_URL` and `SUPABASE_ANON_KEY` to the same public project values, plus `CORS_ORIGINS=https://rakshak-01.vercel.app`.
-5. Redeploy both services. Sign-up stores the selected Parent/Guardian role in Supabase metadata, then exchanges the verified Supabase session for a Rakshak API session so account history and family links remain scoped.
+4. In Render, set `SUPABASE_URL` and `SUPABASE_ANON_KEY` to the same public project values, plus `CORS_ORIGINS=https://rakshak-01.vercel.app`. Optional: set `GOOGLE_SAFE_BROWSING_API_KEY` for live URL reputation lookups, `AI_ANALYSIS_URL` + `AI_ANALYSIS_API_KEY` for per-scan opt-in AI second opinions, and `RESEND_API_KEY` + `INVITATION_FROM_EMAIL` for family invitation email. Verify the sender domain with Resend before production use.
+5. Apply `migrations/001_rakshak_schema.sql` when provisioning PostgreSQL tables. The migration adds report fields and indexes; it intentionally does not enable `auth.uid()` RLS because these tables are accessed through FastAPI's separate authenticated session. Do not grant browser clients direct access to these tables. Redeploy both services. Sign-up stores the selected Parent/Guardian role in Supabase metadata, then exchanges the verified Supabase session for a Rakshak API session so account history and family links remain scoped.
 
-The anon key is safe for browser use when Supabase Row Level Security is configured. Never put a Supabase service-role key in Vercel or frontend variables.
+The Supabase anon key is public and is used only for Supabase Auth. Never put a Supabase service-role key in Vercel or frontend variables. Application records are accessed through the FastAPI API, not directly from the browser.
 
 ## Manual hosting
 
@@ -55,9 +55,9 @@ The React frontend can be hosted on Vercel. The FastAPI backend must be hosted s
 
 ### Demo limitations before public use
 
-The API persists account profiles, hashed expiring API sessions, derived scan summaries, family links, alerts, and private per-account indicator reports in SQLite locally or PostgreSQL when configured. Raw message text and submitted URLs are not intentionally stored in scan history. Community indicator reports are private to the submitting account; there is no shared public threat feed. Family invitations require authenticated accounts and one-time codes, but are not emailed automatically; users must share the code privately.
+The API persists account profiles, hashed expiring API sessions, derived scan summaries, family links, alerts, and private per-account indicator reports in SQLite locally or PostgreSQL when configured. Raw message text and submitted URLs are not intentionally stored in scan history. Community indicator reports are private to the submitting account; there is no shared public threat feed. Family invitations require authenticated accounts and one-time codes. When Resend is configured, codes are emailed to the invited address; otherwise, or if delivery fails, the inviter receives the code for manual sharing.
 
-For a public production service, use managed PostgreSQL with backups, configure HTTPS and exact CORS origins, add rate limiting and abuse monitoring, and review account recovery and session controls. Do not enter OTPs, UPI PINs, passwords, or other banking credentials. Do not treat the scores as confirmation that a transaction or website is malicious or safe.
+For a public production service, use managed PostgreSQL with backups, configure HTTPS and exact CORS origins, use a distributed rate limiter for multiple backend instances, and review account recovery and session controls. Do not enter OTPs, UPI PINs, passwords, or other banking credentials. Do not treat the scores as confirmation that a transaction or website is malicious or safe.
 
 ## Test
 
@@ -74,8 +74,10 @@ py -m pytest -q
 
 ## External services
 
-When `VITE_API_URL` is unset, the frontend uses a transparent local rule-based screening demo and stores demo activity in this browser's local storage. This lets the guided message → payment pause → guardian alert scenario run without an API. That activity does not sync across devices. The URL scanner inspects URL structure only, never opens a link, and does not check TLS certificates or a live threat feed.
+When `VITE_API_URL` is unset, the frontend uses a transparent local rule-based screening demo and stores demo activity in this browser's local storage. Password strength auditing always runs 100% locally in browser memory and never transmits passwords. The Phishing URL Detector inspects URL structure without opening links and queries Google Safe Browsing only when `GOOGLE_SAFE_BROWSING_API_KEY` is configured.
 
-Setting `VITE_API_URL` enables the FastAPI service, including token-authenticated, account-scoped history, family links, and alerts. Setting the Supabase variables enables email/password authentication; the API verifies the Supabase session through the Supabase Auth user endpoint before issuing its own scoped session, bound to the provider's immutable user ID. Rate limiting, email delivery for family invites, push notifications, and external threat-intelligence checks are not configured.
+Setting `VITE_API_URL` enables the FastAPI service, including the SSRF-protected passive Website Security Scanner (`/api/website/scan`), token-authenticated account-scoped history & exportable reports, family links, in-process sliding-window rate limiting, and alerts. Setting the Supabase variables enables email/password authentication; the API verifies the Supabase session through the Supabase Auth user endpoint before issuing its own scoped session, bounded by the verified provider token expiry and bound to the provider's immutable user ID. AI analysis is opt-in per scan and only runs when its provider is configured. Family invite email requires the optional Resend settings above; push notifications are not configured.
+
+The frontend manifest supports installation and a text/URL share target on compatible browsers. Shared content is intercepted by the service worker and passed to the scanner in a URL fragment, not a server query string; it is held temporarily in browser session storage until the scanner opens. The app does not open shared links. No offline scan cache or push-notification service worker is provided.
 
 Rakshak provides screening and educational guidance. It does not guarantee scam detection, verify a UPI recipient, intercept or freeze real payments, or provide forensic deepfake verification.

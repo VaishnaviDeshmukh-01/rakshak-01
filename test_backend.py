@@ -1,6 +1,10 @@
+import asyncio
+import base64
+import json
+from datetime import datetime, timedelta, timezone
 from fastapi.testclient import TestClient
 import backend as backend_module
-from backend import app, hash_password, issue_session
+from backend import app, hash_password, issue_session, _supabase_access_token_expiry, apply_optional_ai_layer, send_family_invitation_email
 from storage import create_user
 from uuid import uuid4
 
@@ -339,3 +343,235 @@ def test_logout_revokes_session():
     history_response = client.get('/api/history', headers=headers)
     assert logout_response.status_code == 200
     assert history_response.status_code == 401
+
+
+def test_website_scan_requires_authorization_checkbox():
+    response = client.post('/api/website/scan', json={'url': 'https://example.com', 'authorized_to_test': False}, headers=auth_headers())
+    assert response.status_code == 400
+    assert 'authorization' in response.json()['detail'].lower()
+
+
+def test_website_scan_blocks_ssrf_targets():
+    headers = auth_headers()
+    blocked_targets = [
+        'http://127.0.0.1/',
+        'http://localhost/admin',
+        'http://169.254.169.254/latest/meta-data/',
+        'http://10.0.0.1/',
+        'http://192.168.1.10/',
+        'http://172.16.0.5/',
+        'http://metadata.google.internal/',
+        'http://[::1]/',
+        'http://[::ffff:127.0.0.1]/',
+        'http://example.com:22/',
+        'file:///etc/passwd',
+        'http://user:pass@example.com/',
+    ]
+    for target in blocked_targets:
+        res = client.post('/api/website/scan', json={'url': target, 'authorized_to_test': True}, headers=headers)
+        assert res.status_code == 400, f'Expected SSRF block for {target}, got {res.status_code}: {res.text}'
+
+
+def test_website_scan_blocks_dns_resolving_to_private_ip(monkeypatch):
+    import socket
+    import website_scanner
+
+    def fake_getaddrinfo(host, port, type=0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', port))]
+
+    monkeypatch.setattr(website_scanner.socket, 'getaddrinfo', fake_getaddrinfo)
+    res = client.post('/api/website/scan', json={'url': 'https://rebind.example.com', 'authorized_to_test': True}, headers=auth_headers())
+    assert res.status_code == 400
+    assert 'restricted' in res.json()['detail'].lower()
+
+
+def test_website_scan_passive_analysis_and_report_isolation(monkeypatch):
+    import httpx
+    import socket
+    import website_scanner
+
+    def fake_getaddrinfo(host, port, type=0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', port))]
+
+    monkeypatch.setattr(website_scanner.socket, 'getaddrinfo', fake_getaddrinfo)
+    monkeypatch.setattr(
+        website_scanner,
+        '_inspect_tls_sync',
+        lambda ip_addr, host, port=443: {
+            'tls_checked': True,
+            'tls_valid': True,
+            'tls_version': 'TLSv1.3',
+            'cipher': 'TLS_AES_256_GCM_SHA384 (256-bit)',
+            'cert_subject': host,
+            'cert_issuer': 'DigiCert Test',
+            'cert_expires_at': '2027-06-01T00:00:00+00:00',
+            'cert_days_remaining': 120,
+            'tls_error': None,
+        },
+    )
+
+    class FakeStreamResponse:
+        def __init__(self, status_code, headers, text, url):
+            self.status_code = status_code
+            self.headers = httpx.Headers(headers)
+            self._text = text
+            self.request = httpx.Request('GET', url)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aiter_bytes(self):
+            yield self._text.encode()
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def stream(self, method, url):
+            return FakeStreamResponse(
+                200,
+                {'Server': 'nginx/1.24.0', 'Set-Cookie': 'sid=secretvalue; Path=/'},
+                '<html><body>Hello</body></html>',
+                url,
+            )
+
+        async def head(self, url):
+            return httpx.Response(404)
+
+    monkeypatch.setattr(website_scanner.httpx, 'AsyncClient', FakeAsyncClient)
+
+    owner_headers = auth_headers()
+    other_headers = auth_headers()
+    res = client.post('/api/website/scan', json={'url': 'https://example.com', 'authorized_to_test': True}, headers=owner_headers)
+    assert res.status_code == 200
+    data = res.json()
+    assert data['https_enabled'] is True
+    assert data['tls']['tls_version'] == 'TLSv1.3'
+    assert 'strict-transport-security' in data['headers_missing']
+    assert 'content-security-policy' in data['headers_missing']
+    assert any(f['code'] == 'server-version-disclosure' for f in data['findings'])
+    assert 'secretvalue' not in str(data)
+
+    scan_id = data['scan_id']
+    report_res = client.get(f'/api/history/{scan_id}', headers=owner_headers)
+    assert report_res.status_code == 200
+    assert report_res.json()['event']['target_summary'] == 'https://example.com'
+    assert len(report_res.json()['event']['remediation']) > 0
+    assert 'passive' in report_res.json()['event']['limitations'].lower()
+
+    # Another user must not be able to read this report
+    assert client.get(f'/api/history/{scan_id}', headers=other_headers).status_code == 404
+
+
+def test_phishing_url_typosquatting_and_profile_endpoints():
+    headers = auth_headers()
+    typo = client.post('/api/urls/check', json={'value': 'https://paytrn-login.example/verify'}, headers=headers)
+    assert typo.status_code == 200
+    typo_data = typo.json()
+    assert typo_data['threat_feed_checked'] is False
+    assert typo_data['reputation_provider'] == 'not_configured'
+    assert any(f['code'] == 'typosquat-lookalike' for f in typo_data['findings'])
+
+    me = client.get('/api/me', headers=headers)
+    assert me.status_code == 200
+    role_change = client.patch('/api/profile', json={'name': 'Updated Guardian', 'role': 'Guardian'}, headers=headers)
+    assert role_change.status_code == 409
+    updated = client.patch('/api/profile', json={'name': 'Updated Guardian', 'role': 'Parent'}, headers=headers)
+    assert updated.status_code == 200
+    assert updated.json()['user']['name'] == 'Updated Guardian'
+    assert updated.json()['user']['role'] == 'Parent'
+
+
+def test_family_role_is_immutable_after_registration():
+    headers = account('Parent')
+    response = client.patch('/api/profile', json={'name': 'Changed Role', 'role': 'Guardian'}, headers=headers)
+    assert response.status_code == 409
+
+
+def test_supabase_api_session_expiry_is_bounded_by_verified_token_expiry():
+    token_expiry = datetime.now(timezone.utc) + timedelta(minutes=8)
+    payload = base64.urlsafe_b64encode(json.dumps({'exp': int(token_expiry.timestamp())}).encode()).decode().rstrip('=')
+    expiry = _supabase_access_token_expiry(f'header.{payload}.signature')
+    assert 0 < (expiry - datetime.now(timezone.utc)).total_seconds() <= 8 * 60
+
+
+def test_ai_second_opinion_requires_per_scan_opt_in(monkeypatch):
+    monkeypatch.setenv('AI_ANALYSIS_URL', 'https://ai.invalid/v1/chat/completions')
+    monkeypatch.setenv('AI_ANALYSIS_API_KEY', 'test-key')
+    result = {'risk_score': 70, 'findings': []}
+    analyzed = asyncio.run(apply_optional_ai_layer('private message', result.copy()))
+    assert analyzed == result
+
+
+def test_family_invitation_email_is_idempotently_sent_through_resend(monkeypatch):
+    monkeypatch.setenv('RESEND_API_KEY', 'test-resend-key')
+    monkeypatch.setenv('INVITATION_FROM_EMAIL', 'Rakshak <safety@example.test>')
+    captured = {}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, headers, json):
+            captured.update(url=url, headers=headers, payload=json)
+            return FakeResponse()
+
+    monkeypatch.setattr(backend_module.httpx, 'AsyncClient', FakeClient)
+    status = asyncio.run(send_family_invitation_email('guardian@example.test', 'Guardian', 'Parent', 'one-time-token'))
+    assert status == 'email_sent'
+    assert captured['url'] == 'https://api.resend.com/emails'
+    assert captured['payload']['to'] == ['guardian@example.test']
+    assert 'one-time-token' in captured['payload']['text']
+    assert captured['headers']['Idempotency-Key']
+
+
+def test_invitation_response_hides_token_after_email_delivery(monkeypatch):
+    async def report_sent(*args, **kwargs):
+        return 'email_sent'
+
+    monkeypatch.setattr(backend_module, 'send_family_invitation_email', report_sent)
+    response = client.post(
+        '/api/family/invitations',
+        json={'name': 'Guardian', 'email': f'guardian-{uuid4().hex}@example.test'},
+        headers=auth_headers(),
+    )
+    assert response.status_code == 200
+    assert response.json()['delivery_status'] == 'email_sent'
+    assert 'invite_token' not in response.json()
+
+
+def test_rate_limiting_and_security_headers():
+    backend_module.reset_rate_limits()
+    headers = auth_headers()
+    try:
+        hit_429 = False
+        for _ in range(25):
+            r = client.post('/api/website/scan', json={'url': 'https://example.com', 'authorized_to_test': False}, headers=headers)
+            assert r.headers['x-permitted-cross-domain-policies'] == 'none'
+            assert r.headers['x-frame-options'] == 'DENY'
+            if r.status_code == 429:
+                hit_429 = True
+                assert 'retry-after' in r.headers
+                break
+        assert hit_429
+    finally:
+        backend_module.reset_rate_limits()

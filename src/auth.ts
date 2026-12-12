@@ -1,4 +1,5 @@
 import { createClient, type AuthResponse, type User } from '@supabase/supabase-js'
+import { API_BASE, clearStoredAuth, getAuthToken, getStoredUser, setStoredAuth, type StoredUser } from './api'
 
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL as string | undefined
 const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined
@@ -33,6 +34,13 @@ export async function updatePassword(password: string): Promise<void> {
   if (error) throw error
 }
 
+export async function updateSupabaseProfile(name: string, role: 'Parent' | 'Guardian'): Promise<User | null> {
+  if (!supabase) return null
+  const { data, error } = await supabase.auth.updateUser({ data: { name, role } })
+  if (error) throw error
+  return data.user
+}
+
 export async function signOutSupabase(): Promise<void> {
   if (supabase) await supabase.auth.signOut()
 }
@@ -45,4 +53,47 @@ export function userProfile(user: User): { id: string; email: string; name: stri
     name: String(metadata.name || user.email?.split('@')[0] || 'Rakshak member'),
     role: metadata.role === 'Guardian' ? 'Guardian' : 'Parent',
   }
+}
+
+let syncedSupabaseAccessToken: string | null = null
+
+export function resetSyncedSupabaseToken(): void {
+  syncedSupabaseAccessToken = null
+}
+
+export async function syncSupabaseSession(
+  session: { access_token: string; user: User } | null,
+): Promise<void> {
+  if (!session) {
+    syncedSupabaseAccessToken = null
+    clearStoredAuth()
+    return
+  }
+  if (syncedSupabaseAccessToken === session.access_token && getAuthToken() && getStoredUser()) {
+    return
+  }
+  if (!API_BASE) {
+    clearStoredAuth()
+    throw new Error('Rakshak account API is not configured for this deployment.')
+  }
+  const response = await fetch(`${API_BASE}/auth/supabase`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ access_token: session.access_token }),
+  })
+  const data = await response.json().catch(() => null)
+  if (!response.ok || !data?.token) {
+    clearStoredAuth()
+    throw new Error(data?.detail || 'Could not establish a Rakshak account session.')
+  }
+  const profile: StoredUser = data.user
+    ? {
+        id: String(data.user.id),
+        email: String(data.user.email),
+        name: String(data.user.name),
+        role: data.user.role === 'Guardian' ? 'Guardian' : 'Parent',
+      }
+    : userProfile(session.user)
+  setStoredAuth(data.token, profile)
+  syncedSupabaseAccessToken = session.access_token
 }

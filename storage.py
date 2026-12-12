@@ -3,7 +3,7 @@ import os
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine, func, inspect, select, text
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
@@ -37,6 +37,11 @@ class SafetyEvent(Base):
     is_read: Mapped[bool] = mapped_column(default=False, nullable=False)
     source_event_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
     findings_json: Mapped[str] = mapped_column(Text, default="[]")
+    remediation_json: Mapped[str] = mapped_column(Text, default="[]")
+    target_summary: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    limitations: Mapped[str | None] = mapped_column(Text, nullable=True)
+    analysis_mode: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    metadata_json: Mapped[str] = mapped_column(Text, default="{}")
     explanation: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
 
@@ -103,6 +108,16 @@ with engine.begin() as connection:
         connection.execute(text("ALTER TABLE safety_events ADD COLUMN is_read BOOLEAN NOT NULL DEFAULT FALSE"))
     if "source_event_id" not in existing_columns:
         connection.execute(text("ALTER TABLE safety_events ADD COLUMN source_event_id VARCHAR(100)"))
+    if "remediation_json" not in existing_columns:
+        connection.execute(text("ALTER TABLE safety_events ADD COLUMN remediation_json TEXT NOT NULL DEFAULT '[]'"))
+    if "target_summary" not in existing_columns:
+        connection.execute(text("ALTER TABLE safety_events ADD COLUMN target_summary VARCHAR(255)"))
+    if "limitations" not in existing_columns:
+        connection.execute(text("ALTER TABLE safety_events ADD COLUMN limitations TEXT"))
+    if "analysis_mode" not in existing_columns:
+        connection.execute(text("ALTER TABLE safety_events ADD COLUMN analysis_mode VARCHAR(160)"))
+    if "metadata_json" not in existing_columns:
+        connection.execute(text("ALTER TABLE safety_events ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'"))
     connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_safety_event_source_per_owner ON safety_events (owner_id, source_event_id)"))
     link_columns = {column["name"] for column in inspect(engine).get_columns("family_links")}
     if "expires_at" not in link_columns:
@@ -117,7 +132,10 @@ def record_safety_event(event_type: str, result: dict, owner_id: str, source_eve
         "explanation": str(item.get("explanation", ""))[:700],
         "severity": str(item.get("severity", "info"))[:20],
         "points": max(0, min(100, int(item.get("points", 0)))),
-    } for item in findings[:20]]
+        **({"evidence": str(item.get("evidence"))[:180]} if item.get("evidence") else {}),
+    } for item in findings[:25]]
+    remediation = [str(step)[:300] for step in (result.get("recommended_next_steps") or [])[:12]]
+    safe_meta = result.get("safe_metadata") if isinstance(result.get("safe_metadata"), dict) else {}
     if source_event_id:
         with SessionLocal() as session:
             existing = session.scalar(select(SafetyEvent).where(SafetyEvent.owner_id == owner_id, SafetyEvent.source_event_id == source_event_id))
@@ -133,6 +151,11 @@ def record_safety_event(event_type: str, result: dict, owner_id: str, source_eve
         risk_tier=str(result.get("risk_tier", "Low"))[:24],
         severity=str(result.get("severity", ""))[:24] or None,
         findings_json=json.dumps(safe_findings),
+        remediation_json=json.dumps(remediation),
+        target_summary=str(result.get("target_summary"))[:255] if result.get("target_summary") else None,
+        limitations=str(result.get("limitations"))[:1000] if result.get("limitations") else None,
+        analysis_mode=str(result.get("analysis_mode"))[:160] if result.get("analysis_mode") else None,
+        metadata_json=json.dumps(safe_meta),
         explanation=str(result.get("explanation", ""))[:2000],
         is_read=bool(result.get("is_read", False)),
         source_event_id=source_event_id,
@@ -154,6 +177,14 @@ def record_safety_event(event_type: str, result: dict, owner_id: str, source_eve
 
 
 def serialize_event(event: SafetyEvent) -> dict:
+    def safe_json(raw: str | None, fallback):
+        if not raw:
+            return fallback
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return fallback
+
     return {
         "id": event.id,
         "event_type": event.event_type,
@@ -162,11 +193,22 @@ def serialize_event(event: SafetyEvent) -> dict:
         "risk_level": event.risk_level,
         "risk_tier": event.risk_tier,
         "severity": event.severity,
-        "findings": json.loads(event.findings_json),
+        "target_summary": event.target_summary,
+        "findings": safe_json(event.findings_json, []),
+        "remediation": safe_json(event.remediation_json, []),
+        "limitations": event.limitations,
+        "analysis_mode": event.analysis_mode,
+        "metadata": safe_json(event.metadata_json, {}),
         "explanation": event.explanation,
         "timestamp": event.created_at.isoformat(),
         "is_read": event.is_read,
     }
+
+
+def get_safety_event(event_id: str, owner_id: str) -> dict | None:
+    with SessionLocal() as session:
+        event = session.scalar(select(SafetyEvent).where(SafetyEvent.id == event_id, SafetyEvent.owner_id == owner_id))
+        return serialize_event(event) if event else None
 
 
 def list_safety_events(owner_id: str, limit: int = 100) -> list[dict]:
@@ -178,15 +220,51 @@ def list_safety_events(owner_id: str, limit: int = 100) -> list[dict]:
 
 def get_analytics(owner_id: str) -> dict:
     with SessionLocal() as session:
-        query = select(SafetyEvent).where(SafetyEvent.owner_id == owner_id, SafetyEvent.event_type != "alert")
-        total = session.scalar(select(func.count()).select_from(query.subquery())) or 0
-        rows = session.execute(select(SafetyEvent.risk_level, func.count()).where(SafetyEvent.owner_id == owner_id, SafetyEvent.event_type != "alert").group_by(SafetyEvent.risk_level)).all()
-        counts = {level: count for level, count in rows}
+        events = session.scalars(select(SafetyEvent).where(SafetyEvent.owner_id == owner_id)).all()
+        scan_events = [e for e in events if e.event_type != "alert"]
+        alert_events = [e for e in events if e.event_type == "alert"]
+        total = len(scan_events)
+        level_counts = {"Dangerous": 0, "Suspicious": 0, "Safe": 0}
+        tier_counts = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0}
+        type_counts = {"message": 0, "website": 0, "url": 0, "payment": 0}
+        finding_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+
+        for ev in scan_events:
+            if ev.risk_level in level_counts:
+                level_counts[ev.risk_level] += 1
+            if ev.risk_tier in tier_counts:
+                tier_counts[ev.risk_tier] += 1
+            if ev.event_type in type_counts:
+                type_counts[ev.event_type] += 1
+            try:
+                parsed_findings = json.loads(ev.findings_json or "[]")
+                for finding in parsed_findings:
+                    sev = str(finding.get("severity", "info")).lower()
+                    if sev in finding_counts:
+                        finding_counts[sev] += 1
+            except ValueError:
+                pass
+
+        unread_alerts = sum(1 for a in alert_events if not a.is_read)
+        if total > 0:
+            avg_risk = sum(ev.risk_score for ev in scan_events) / total
+            security_score = max(0, min(100, round(100 - avg_risk)))
+        else:
+            security_score = None
+
         return {
             "total_scans": total,
-            "dangerous": counts.get("Dangerous", 0),
-            "suspicious": counts.get("Suspicious", 0),
-            "safe": counts.get("Safe", 0),
+            "dangerous": level_counts["Dangerous"],
+            "suspicious": level_counts["Suspicious"],
+            "safe": level_counts["Safe"],
+            "critical": tier_counts["Critical"],
+            "high": tier_counts["High"],
+            "medium": tier_counts["Medium"],
+            "low": tier_counts["Low"],
+            "finding_counts": finding_counts,
+            "by_type": type_counts,
+            "unread_alerts": unread_alerts,
+            "security_score": security_score,
         }
 
 
@@ -338,6 +416,17 @@ def create_user(email: str, name: str, role: str, password_hash: str, password_s
     with SessionLocal() as session:
         user = UserAccount(id=user_id, email=email, name=name, role=role, password_hash=password_hash, password_salt=password_salt)
         session.add(user)
+        session.commit()
+        return {"id": user.id, "name": user.name, "email": user.email, "role": user.role}
+
+
+def update_user_profile(user_id: str, name: str, role: str) -> dict | None:
+    with SessionLocal() as session:
+        user = session.get(UserAccount, user_id)
+        if user is None:
+            return None
+        user.name = name[:100]
+        user.role = role if role in {"Parent", "Guardian"} else user.role
         session.commit()
         return {"id": user.id, "name": user.name, "email": user.email, "role": user.role}
 

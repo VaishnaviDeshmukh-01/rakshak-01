@@ -12,6 +12,7 @@ export type RiskFinding = {
 }
 
 export type ExplainableResult = {
+  scan_id?: string
   risk_score: number
   risk_tier: RiskTier
   risk_level: RiskLevel
@@ -20,6 +21,40 @@ export type ExplainableResult = {
   explanation: string
   recommended_next_steps: string[]
   analysis_mode: string
+  target_summary?: string | null
+  limitations?: string | null
+}
+
+export type WebsiteScanResult = ExplainableResult & {
+  hostname: string
+  final_scheme: string
+  http_status: number
+  available: boolean
+  https_enabled: boolean
+  latency_ms: number
+  redirect_count: number
+  redirect_chain: Array<{
+    from_scheme: string
+    from_host: string
+    status: number
+    to_scheme: string
+    to_host: string
+  }>
+  security_txt_present: boolean
+  tls: {
+    tls_checked: boolean
+    tls_valid: boolean | null
+    tls_version: string | null
+    cipher: string | null
+    cert_subject: string | null
+    cert_issuer: string | null
+    cert_expires_at: string | null
+    cert_days_remaining: number | null
+    tls_error: string | null
+  }
+  headers_present: string[]
+  headers_missing: string[]
+  checked_at: string
 }
 
 export type ScanResult = ExplainableResult & {
@@ -68,6 +103,36 @@ const knownBrandDomains: Record<string, string[]> = {
   sbi: ['sbi.co.in', 'onlinesbi.sbi'],
   hdfc: ['hdfcbank.com'],
   icici: ['icicibank.com'],
+  axis: ['axisbank.com'],
+  kotak: ['kotak.com'],
+  uidai: ['uidai.gov.in'],
+  irctc: ['irctc.co.in'],
+}
+
+function editDistance(a: string, b: string): number {
+  if (a === b) return 0
+  if (a.length < b.length) [a, b] = [b, a]
+  if (!b.length) return a.length
+  let prev = Array.from({ length: b.length + 1 }, (_, idx) => idx)
+  for (let i = 1; i <= a.length; i += 1) {
+    const curr = [i]
+    for (let j = 1; j <= b.length; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1
+      curr.push(Math.min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost))
+    }
+    prev = curr
+  }
+  return prev[b.length]
+}
+
+function normalizeConfusables(label: string): string {
+  return label
+    .replace(/0/g, 'o')
+    .replace(/1/g, 'l')
+    .replace(/3/g, 'e')
+    .replace(/5/g, 's')
+    .replace(/rn/g, 'm')
+    .replace(/vv/g, 'w')
 }
 
 function termPattern(term: string): RegExp {
@@ -142,6 +207,30 @@ export function analyzeUrl(input: string, registrableDomain?: string | null): Ur
     }
     if (labels.length >= 4 && labels.slice(-3, -1).some(label => knownBrandDomains[label])) {
       findings.push({ code: 'misleading-subdomain', title: 'Potentially misleading subdomain structure', explanation: 'The important website owner is the final registered domain, not text at the beginning of the address. Read the host from right to left.', severity: 'medium', points: 18, evidence: host })
+    }
+    const primaryLabel = labels.length >= 2 ? labels[labels.length - 2] : labels[0] || ''
+    const candidateParts = [primaryLabel, ...primaryLabel.split('-').filter(part => part.length >= 4)]
+    const targetTokens = ['paytm', 'phonepe', 'hdfcbank', 'icicibank', 'onlinesbi', 'axisbank', 'google', 'amazon', 'flipkart', 'incometax']
+    const officialSet = new Set([...Object.values(knownBrandDomains).flat(), 'amazon.in', 'amazon.com', 'flipkart.com', 'incometax.gov.in'])
+    const isOfficial = officialSet.has(host) || [...officialSet].some(domain => host.endsWith(`.${domain}`))
+    if (!isOfficial) {
+      let foundTypo = false
+      for (const part of candidateParts) {
+        const normPart = normalizeConfusables(part)
+        for (const token of targetTokens) {
+          if (part !== token && (editDistance(part, token) === 1 || (normPart === token && part !== token))) {
+            findings.push({ code: 'typosquat-lookalike', title: 'Potential lookalike or typosquatted domain', explanation: `The domain label “${part}” closely resembles “${token}”. Verify the exact address in an official app.`, severity: 'high', points: 28, evidence: host })
+            foundTypo = true
+            break
+          }
+        }
+        if (foundTypo) break
+      }
+    }
+    if (['.tk', '.ml', '.ga', '.cf', '.gq', '.top', '.xyz', '.click', '.loan', '.zip'].some(tld => host.endsWith(tld))) {
+      if (['login', 'verify', 'kyc', 'bank', 'upi', 'refund', 'account', 'update'].some(word => raw.toLowerCase().includes(word))) {
+        findings.push({ code: 'suspicious-tld-lure', title: 'High-risk TLD paired with account/payment keywords', explanation: 'The link combines an uncommon low-trust domain ending with account or verification keywords.', severity: 'medium', points: 18, evidence: host })
+      }
     }
   }
   if (parsed && parsed.protocol === 'http:') {

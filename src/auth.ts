@@ -16,7 +16,7 @@ export async function signInWithSupabase(email: string, password: string): Promi
 
 export async function signUpWithSupabase(email: string, password: string, name: string, role: 'Parent' | 'Guardian'): Promise<AuthResponse> {
   if (!supabase) throw new Error('Supabase Auth is not configured.')
-  return supabase.auth.signUp({ email, password, options: { data: { name, role } } })
+  return supabase.auth.signUp({ email, password, options: { data: { name, role }, emailRedirectTo: `${window.location.origin}/login` } })
 }
 
 export async function requestPasswordReset(email: string): Promise<void> {

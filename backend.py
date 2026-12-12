@@ -8,6 +8,7 @@ import re
 import secrets
 from typing import Literal
 from urllib.parse import parse_qs, urlparse
+from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,7 +16,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 import httpx
 
-from storage import accept_family_invitation, create_auth_session, create_community_report, create_family_invitation, create_user, get_analytics, get_user_by_email, get_user_for_session, linked_user_ids, list_community_reports, list_family_links, list_safety_events, record_safety_event, revoke_auth_session
+from storage import accept_family_invitation, create_auth_session, create_community_report, create_family_invitation, create_user, delete_safety_event, engine, get_analytics, get_user_by_email, get_user_for_session, linked_user_ids, list_community_reports, list_family_links, list_safety_events, record_safety_event, remove_family_link, revoke_auth_session, set_safety_event_read, update_family_invitation
 
 app = FastAPI(title="Rakshak API", version="1.0.0")
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -31,6 +32,7 @@ class ScanRequest(BaseModel):
 
 class UrlRequest(BaseModel):
     value: str = Field(min_length=1, max_length=2048)
+    registrable_domain: str | None = Field(default=None, max_length=253)
 
 class UpiRequest(BaseModel):
     value: str = Field(min_length=1, max_length=2000)
@@ -58,6 +60,13 @@ class InviteRequest(BaseModel):
 
 class AcceptInviteRequest(BaseModel):
     token: str = Field(min_length=16, max_length=200)
+
+class AlertReadRequest(BaseModel):
+    is_read: bool = True
+
+class AlertRequest(BaseModel):
+    title: str = Field(default="Family safety check-in", max_length=180)
+    request_id: UUID | None = None
 
 
 def hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
@@ -105,14 +114,14 @@ def detect_scam(text: str, media_type: str) -> dict:
     def has_any(*terms: str) -> bool:
         return any(has_term(term) for term in terms)
 
-    authority = has_any("police", "cbi", "crime branch", "customs officer", "court officer")
+    authority = has_any("police", "cbi", "crime branch", "customs officer", "court officer", "income tax", "ed officer", "narcotics bureau", "cyber cell")
     arrest = has_any("arrest", "arresting", "digital arrest", "under investigation", "case against you")
     money_request = has_any("pay", "payment", "money", "transfer", "upi", "fine", "fee", "deposit")
     urgency = has_any("urgent", "immediately", "within 24 hours", "today", "right now", "now")
     link_match = re.search(r"(?:https?://|www\.|bit\.ly/|tinyurl\.com/|t\.co/)[^\s]+", sample)
 
     if authority and arrest:
-        score += 32
+        score += 45
         category = "Digital arrest impersonation"
         red_flags.extend(["Police or agency impersonation", "Threat of arrest"])
         techniques.extend(["Fear", "Authority pressure"])
@@ -147,6 +156,14 @@ def detect_scam(text: str, media_type: str) -> dict:
         techniques.append("Credential harvesting")
         evidence.extend([term for term in ("otp", "one time password", "verification code", "share", "enter") if has_term(term)])
 
+    credential_request = has_any("password", "upi pin", "atm pin", "card cvv", "banking details", "netbanking password") and has_any("share", "tell", "send", "enter", "provide", "reply", "confirm")
+    if credential_request:
+        score += 36
+        category = "Credential theft attempt"
+        red_flags.append("Request to disclose a password, PIN, or banking credential")
+        techniques.append("Credential harvesting")
+        evidence.extend([term for term in ("password", "upi pin", "atm pin", "card cvv", "banking details") if has_term(term)])
+
     if has_any("customer support", "customer care", "helpline", "support agent") and has_any("anydesk", "screen share", "remote access", "refund", "install this app"):
         score += 34
         category = "Fake customer-support scam"
@@ -154,7 +171,15 @@ def detect_scam(text: str, media_type: str) -> dict:
         techniques.append("Trust exploitation")
         evidence.extend([term for term in ("customer support", "customer care", "anydesk", "screen share", "remote access", "refund") if has_term(term)])
 
-    if has_any("lottery", "prize winner", "you have won", "claim your reward") and money_request:
+    refund_pressure = has_any("refund", "cashback", "reversal") and has_any("pay fee", "processing fee", "transfer", "send money", "scan qr", "scan this qr", "enter upi pin", "pay first")
+    if refund_pressure:
+        score += 34
+        category = "Refund or payment reversal scam"
+        red_flags.append("Refund claim paired with a payment or credential request")
+        techniques.extend(["Reward bait", "Payment manipulation"])
+        evidence.extend([term for term in ("refund", "cashback", "reversal", "processing fee", "transfer", "scan qr", "pay first") if has_term(term)])
+
+    if has_any("lottery", "prize winner", "you have won", "claim your reward", "reward credited") and money_request:
         score += 30
         category = "Lottery or reward-fee scam"
         red_flags.append("Prize claim linked to a payment request")
@@ -340,40 +365,68 @@ def logout(user: dict = Depends(require_user), credentials: HTTPAuthorizationCre
 def invite_family(payload: InviteRequest, user: dict = Depends(require_user)):
     token = secrets.token_urlsafe(24)
     email = normalize_email(payload.email or payload.name)
+    if email == normalize_email(user["email"]):
+        raise HTTPException(status_code=422, detail="You cannot invite your own account.")
     display_name = payload.name.strip() if payload.email else email.split("@")[0]
-    invitation = create_family_invitation(user["id"], email, display_name, hashlib.sha256(token.encode()).hexdigest())
+    invited_role = "Guardian" if user.get("role") == "Parent" else "Parent"
+    try:
+        invitation = create_family_invitation(user["id"], email, display_name, invited_role, hashlib.sha256(token.encode()).hexdigest())
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error))
     return {**invitation, "invite_token": token}
 
 
 @app.post("/api/family/invitations/accept")
 def accept_invite(payload: AcceptInviteRequest, user: dict = Depends(require_user)):
-    link = accept_family_invitation(hashlib.sha256(payload.token.encode()).hexdigest(), user["id"], user["email"])
+    link = accept_family_invitation(hashlib.sha256(payload.token.encode()).hexdigest(), user["id"], user["email"], user.get("role", "Parent"))
     if link is None:
         raise HTTPException(status_code=400, detail="This invitation is invalid, expired, or addressed to another account.")
     return link
 
+
+@app.post("/api/family/invitations/reject")
+def reject_invite(payload: AcceptInviteRequest, user: dict = Depends(require_user)):
+    rejected = update_family_invitation(hashlib.sha256(payload.token.encode()).hexdigest(), user["email"], "Rejected")
+    if not rejected:
+        raise HTTPException(status_code=404, detail="Invitation is invalid, expired, or addressed to another account.")
+    return {"status": "Rejected"}
+
+
+@app.delete("/api/family/{link_id}")
+def delete_family(link_id: str, user: dict = Depends(require_user)):
+    if not remove_family_link(link_id, user["id"]):
+        raise HTTPException(status_code=404, detail="Family link not found or not authorized.")
+    return {"status": "Removed"}
+
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "demo_mode": False, "history_storage": "sqlite_or_postgres", "hybrid_ai_configured": bool(os.getenv("AI_ANALYSIS_URL") and os.getenv("AI_ANALYSIS_API_KEY"))}
+    database_backend = "postgresql" if "postgresql" in str(engine.url) else "sqlite"
+    return {"status": "ok", "history_storage": database_backend, "durable_storage": database_backend == "postgresql", "supabase_auth_configured": bool(os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_ANON_KEY")), "hybrid_ai_configured": bool(os.getenv("AI_ANALYSIS_URL") and os.getenv("AI_ANALYSIS_API_KEY")), "url_reputation_configured": False}
+
+
+def notify_family_for_high_risk(owner_id: str, source_id: str, event_kind: str, result: dict) -> None:
+    if result.get("risk_score", 0) < 65:
+        return
+    safe_kind = {"message": "message", "url": "link", "payment": "payment"}.get(event_kind, "safety")
+    alert_result = {
+        "category": "High-risk " + safe_kind + " check",
+        "explanation": f"A linked family member’s {safe_kind} screen showed high-risk indicators. Contact them through a trusted channel.",
+        "risk_score": result.get("risk_score", 0),
+        "risk_level": result.get("risk_level", "Dangerous"),
+        "risk_tier": result.get("risk_tier", "High"),
+        "severity": "high",
+        "findings": [],
+    }
+    for recipient_id in linked_user_ids(owner_id):
+        record_safety_event("alert", alert_result, recipient_id, event_kind + "-alert:" + source_id)
 
 @app.post("/api/scans")
 async def create_scan(payload: ScanRequest, user: dict = Depends(require_user)):
     result = detect_scam(payload.text, payload.media_type)
     result = await apply_optional_ai_layer(payload.text, result)
-    record_safety_event("message", result, user["id"])
-    if result.get("risk_score", 0) >= 65:
-        alert_result = {
-            "category": "High-risk safety check",
-            "explanation": f"A linked family member’s safety check was rated {result.get('risk_tier', 'high')} risk. Open Rakshak and contact them through a trusted channel.",
-            "risk_score": result.get("risk_score", 0),
-            "risk_level": result.get("risk_level", "Dangerous"),
-            "risk_tier": result.get("risk_tier", "High"),
-            "severity": "high",
-            "findings": [],
-        }
-        for recipient_id in linked_user_ids(user["id"]):
-            if recipient_id != user["id"]:
-                record_safety_event("alert", alert_result, recipient_id)
+    persist_result = {**result, "findings": [finding for finding in result.get("findings", []) if not str(finding.get("code", "")).startswith("ai-indicator-")]}
+    saved_event = record_safety_event("message", persist_result, user["id"])
+    notify_family_for_high_risk(user["id"], saved_event["id"], "message", result)
     return result
 
 @app.post("/api/urls/check")
@@ -420,6 +473,12 @@ def check_url(payload: UrlRequest, user: dict = Depends(require_user)):
             official = any(host == domain or host.endswith(f".{domain}") for domain in domains)
             if brand in host and not official:
                 add(f"brand-lookalike-{brand}", "Brand name appears outside its official domain", f"The hostname contains {brand} but is not a known {brand} domain. Brand words do not prove affiliation.", "high", 25, host)
+        public_suffix_domain = (payload.registrable_domain or "").lower().rstrip(".")
+        if public_suffix_domain and (host == public_suffix_domain or host.endswith("." + public_suffix_domain)):
+            if public_suffix_domain != host:
+                subdomain = host[:-(len(public_suffix_domain) + 1)]
+                if any(brand in subdomain for brand in ("paytm", "phonepe", "sbi", "hdfc", "icici", "google", "upi")):
+                    add("brand-in-subdomain", "Payment or service brand appears only in a subdomain", "The registered domain is the site owner; a familiar brand in a subdomain does not establish affiliation.", "high", 25, public_suffix_domain)
         if parsed.scheme == "http":
             add("no-https", "Connection does not use HTTPS", "This URL uses HTTP. HTTPS alone would not prove the site is legitimate.", "low", 10, "http")
         suspicious = [key for key in parse_qs(parsed.query).keys() if re.match(r"^(redirect|return|continue|next|url|target|token|otp|pin|password|passwd|secret)$", key, re.IGNORECASE)]
@@ -441,10 +500,15 @@ def check_url(payload: UrlRequest, user: dict = Depends(require_user)):
         "analysis_mode": "Offline URL structure check · no network lookup",
         "url": raw,
         "hostname": host or None,
+        "registrable_domain": public_suffix_domain if valid and public_suffix_domain and (host == public_suffix_domain or host.endswith("." + public_suffix_domain)) else None,
         "certificate_checked": False,
         "threat_feed_checked": False,
+        "reputation_provider": "not_configured",
+        "reputation_lookup_at": None,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
     }
-    record_safety_event("url", result, user["id"])
+    saved_event = record_safety_event("url", result, user["id"])
+    notify_family_for_high_risk(user["id"], saved_event["id"], "url", result)
     return result
 
 @app.post("/api/upi/check")
@@ -455,6 +519,7 @@ def check_upi(payload: UpiRequest, user: dict = Depends(require_user)):
     upi_id = params.get("pa", [None])[0]
     name = params.get("pn", [None])[0] or payload.recipient_name
     amount = params.get("am", [None])[0]
+    description = params.get("tn", [""])[0]
     if "@" not in (upi_id or ""):
         upi_id = value if "@" in value else None
 
@@ -491,9 +556,13 @@ def check_upi(payload: UpiRequest, user: dict = Depends(require_user)):
     elif amount_value is not None and amount_value >= 25000:
         score += 20
         red_flags.append("Large payment amount: review carefully")
-    if any(word in value.lower() for word in ["refund", "lottery", "police", "reward", "verify", "electricity", "reconnect", "disconnect"]):
+    payment_context = (value + " " + description).lower()
+    if any(word in payment_context for word in ["refund", "lottery", "police", "reward", "verify", "electricity", "reconnect", "disconnect"]):
         score += 28
         red_flags.append("Payment context contains common scam pretexts")
+    if any(word in payment_context for word in ["urgent", "immediately", "right now", "today"]) and any(word in payment_context for word in ["pay", "transfer", "send", "fee"]):
+        score += 18
+        red_flags.append("Urgent payment pressure in the payment description")
     score = min(score, 100)
     if score >= 65:
         level = "Dangerous"
@@ -542,7 +611,8 @@ def check_upi(payload: UpiRequest, user: dict = Depends(require_user)):
     } for index, flag in enumerate(red_flags)]
     result["recommended_next_steps"] = result["next_steps"]
     result["analysis_mode"] = "Backend rule-based screen · no bank verification"
-    record_safety_event("payment", result, user["id"])
+    saved_event = record_safety_event("payment", result, user["id"])
+    notify_family_for_high_risk(user["id"], saved_event["id"], "payment", result)
     return result
 
 @app.get("/api/history")
@@ -558,22 +628,44 @@ def get_alerts(user: dict = Depends(require_user)):
     events = list_safety_events(user["id"], 100)
     return {"alerts": [event for event in events if event["event_type"] == "alert"]}
 
+
+@app.patch("/api/alerts/{event_id}/read")
+def update_alert_read_state(event_id: str, payload: AlertReadRequest, user: dict = Depends(require_user)):
+    if not set_safety_event_read(event_id, user["id"], payload.is_read):
+        raise HTTPException(status_code=404, detail="Alert not found in this account.")
+    return {"id": event_id, "is_read": payload.is_read}
+
+
+@app.delete("/api/history/{event_id}")
+def delete_history_event(event_id: str, user: dict = Depends(require_user)):
+    if not delete_safety_event(event_id, user["id"]):
+        raise HTTPException(status_code=404, detail="History item not found in this account.")
+    return {"id": event_id, "deleted": True}
+
 @app.post("/api/alerts")
-def create_alert(payload: dict, user: dict = Depends(require_user)):
-    alert = {"title": str(payload.get("title", "Family safety alert"))[:180], "detail": str(payload.get("detail", "A family safety alert was created."))[:2000], "severity": str(payload.get("severity", "medium"))[:24]}
+def create_alert(payload: AlertRequest, user: dict = Depends(require_user)):
+    requested_title = payload.title
+    safe_titles = {
+        "Family safety check-in": "A family member requested a safety check-in.",
+        "Digital arrest safety check requested": "A family member requested help reviewing a possible authority-threat scam.",
+        "High-risk safety check": "A linked family member had a high-risk safety screen. Contact them through a trusted channel.",
+    }
+    safe_title = requested_title if requested_title in safe_titles else "Family safety check-in"
+    alert = {"title": safe_title, "detail": safe_titles[safe_title], "severity": "high" if safe_title != "Family safety check-in" else "medium"}
     alert_result = {
-        "category": str(payload.get("title", "Family safety alert")),
-        "explanation": str(payload.get("detail", "A family safety alert was created.")),
+        "category": alert["title"],
+        "explanation": alert["detail"],
         "risk_score": 0,
         "risk_level": "Safe",
         "risk_tier": "Low",
-        "severity": str(payload.get("severity", "medium")),
+        "severity": alert["severity"],
         "findings": [],
     }
+    request_id = "manual-alert:" + (str(payload.request_id) if payload.request_id else secrets.token_urlsafe(24))
     recipients = linked_user_ids(user["id"])
     for recipient_id in recipients:
-        record_safety_event("alert", alert_result, recipient_id)
-    return {"id": secrets.token_urlsafe(12), "created_at": datetime.now(timezone.utc).isoformat(), "recipients": len(recipients), **alert}
+        record_safety_event("alert", alert_result, recipient_id, request_id)
+    return {"created_at": datetime.now(timezone.utc).isoformat(), "recipients": len(recipients), **alert}
 
 @app.get("/api/reports")
 def get_reports(user: dict = Depends(require_user)):

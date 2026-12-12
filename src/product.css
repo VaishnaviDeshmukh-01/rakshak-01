@@ -59,6 +59,30 @@ table td, table th { border-color: #1b394c; color: #d7e5ea; }
 .login-card .brand, .login-card .brand span:last-child { color: var(--text-light); }
 .login-card p, .login-card label { color: #aec1ca; }
 .login-card select { color: var(--text-light); background: #091c2a; border-color: #2a4d60; }
+.auth-card { width: min(460px, 100%); padding: clamp(22px, 5vw, 34px); }
+.auth-card form { display: grid; gap: 0; }
+.auth-card form>label { margin-top: 14px; }
+.auth-card form>input, .auth-card form>select { width: 100%; min-height: 44px; border: 1px solid #2a4d60; border-radius: 6px; padding: 0 12px; }
+.password-field { position: relative; display: flex; align-items: center; }
+.password-field input { width: 100%; min-height: 44px; border: 1px solid #2a4d60; border-radius: 6px; padding: 0 46px 0 12px; }
+.password-field button { position: absolute; right: 4px; width: 38px; height: 38px; display: grid; place-items: center; border: 0; border-radius: 5px; background: transparent; color: #a9c2cb; }
+.password-field button:focus-visible, .inline-link:focus-visible, .terms-check input:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+.password-strength { display: flex; align-items: center; gap: 9px; min-height: 23px; color: #a0b6c1; font-size: 10px; }
+.strength-meter { height: 4px; width: 76px; border-radius: 4px; background: #31495a; }
+.strength-1 { background: #e56c72; }.strength-2 { background: #e9a83a; }.strength-3 { background: #87c568; }.strength-4 { background: #4bd3aa; }
+.terms-check { display: flex!important; align-items: flex-start; gap: 9px; margin: 16px 0 2px!important; color: #aec1ca; font-size: 10px!important; line-height: 1.5; }
+.terms-check input { margin: 2px 0 0; accent-color: #27ab98; }
+.auth-card .terms-check input { width: 16px; height: 16px; flex: 0 0 16px; }
+.inline-link { display: inline; border: 0; background: transparent; padding: 0; color: #70d8df; text-decoration: underline; }
+.auth-submit { min-height: 46px; }
+.auth-card .segmented { margin-bottom: 8px; }
+.auth-card :focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+.family-member { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 11px; border: 1px solid #29485b; border-radius: 6px; background: #0b2030; }
+.family-member>span { display: flex; min-width: 0; flex-direction: column; gap: 4px; }.family-member small { overflow-wrap: anywhere; }
+.invite-code { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }.invite-code code { flex: 1; overflow-wrap: anywhere; }
+.history-tools { flex-wrap: wrap; align-items: center; gap: 8px; }.history-tools h2 { margin-right: auto; }.history-tools input { width: min(220px,100%); height: 34px; }.history-row { display: flex; align-items: center; gap: 8px; }.history-open { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(120px, .8fr) minmax(130px, 1.3fr) 70px 80px 62px; align-items: center; gap: 8px; border: 0; background: transparent; color: inherit; text-align: left; }.history-open time { font-size: 9px; color: #9ab0ba; }.history-delete { flex: 0 0 auto; }
+@media(max-width:700px) { .family-link-form { flex-direction: column; }.family-link-form .secondary-btn { width: 100%; }.history-tools { align-items: stretch; }.history-tools h2 { flex: 1 0 100%; }.history-tools input, .history-tools select { width: 100%; }.history-open { grid-template-columns: 1fr auto; }.history-open time, .history-open strong { grid-column: 1; }.history-open span { grid-column: 2; }.history-row { align-items: flex-start; }.history-detail { padding-left: 14px; } }
+@media(max-width:540px) { .login-wrap { min-height: calc(100dvh - 60px); padding: 8px 0; align-items: start; }.auth-card { padding: 22px 18px; }.auth-card h1 { font-size: 22px; margin-top: 18px; } }
 .landing-page { color: var(--text-light); background: radial-gradient(ellipse at 75% 4%, #123149 0, transparent 37%), var(--navy-950); }
 .landing-nav { min-height: 72px; display: flex; align-items: center; gap: 30px; padding: 0 clamp(20px, 5vw, 72px); border-bottom: 1px solid rgba(103, 158, 180, .17); }
 .landing-brand { display: flex; align-items: center; gap: 9px; color: #f4fbfd; text-decoration: none; font-size: 19px; font-weight: 750; margin-right: auto; }

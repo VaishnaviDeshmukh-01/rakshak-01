@@ -1,26 +1,28 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { Activity, AlertTriangle, ArrowRight, Bell, Check, ChevronRight, CreditCard, ExternalLink, LockKeyhole, MessageSquare, ShieldAlert, ShieldCheck, Siren, Users, X } from 'lucide-react'
+import { Activity, AlertTriangle, ArrowRight, Bell, Check, ChevronRight, CreditCard, ExternalLink, LockKeyhole, MessageSquare, ShieldAlert, ShieldCheck, Siren, Trash2, Users, X } from 'lucide-react'
 import { addDemoActivity, updateDemoActivity, type ActivityRecord } from './demoStore'
 import { useSafetyActivity } from './useSafetyActivity'
 import { analyzeMessage, analyzeUrl, checkPayment, type PaymentInput, type PaymentResult, type RiskFinding, type ScanResult, type UrlResult } from './safety'
 
 const API_ORIGIN = import.meta.env.VITE_API_URL?.replace(/\/$/, '')
 
-async function postApi(path: string, body: object) {
+async function callApi(path: string, method: 'GET' | 'POST' | 'PATCH' | 'DELETE', body?: object) {
   if (!API_ORIGIN) return null
   const token = window.localStorage.getItem('rakshak-auth-token')
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (token) headers.Authorization = `Bearer ${token}`
   const response = await fetch(`${API_ORIGIN}/api${path}`, {
-    method: 'POST',
+    method,
     headers,
-    body: JSON.stringify(body),
+    body: body ? JSON.stringify(body) : undefined,
   })
   const data = await response.json().catch(() => null)
   if (!response.ok) throw new Error(data?.detail || 'Safety service unavailable')
   return data
 }
+
+async function postApi(path: string, body: object) { return callApi(path, 'POST', body) }
 
 function Heading({ eyebrow, title, action }: { eyebrow: string; title: string; action?: React.ReactNode }) {
   return <div className="page-title"><div><span>{eyebrow}</span><h1>{title}</h1></div>{action}</div>
@@ -103,7 +105,7 @@ export function UpiSafetyPage() {
   const notifyGuardian = async () => {
     const details = `A risky payment check scored ${result?.risk_score ?? 0}/100. Review with your family before proceeding.`
     addDemoActivity({ kind: 'alert', title: 'Payment safety pause requested', detail: details, severity: 'high' })
-    const savedToAccount = await postApi('/alerts', { title: 'Payment safety pause requested', detail: details, severity: 'high' }).then(Boolean).catch(() => false)
+    const savedToAccount = await postApi('/alerts', { title: 'High-risk safety check', request_id: crypto.randomUUID() }).then(Boolean).catch(() => false)
     setGuardianNotified(true)
     setPauseMessage(savedToAccount ? 'Guardian alert saved to your authenticated account.' : 'Guardian alert saved in this browser only; server delivery was not confirmed.')
   }
@@ -112,7 +114,7 @@ export function UpiSafetyPage() {
     setPauseActive(false)
     const details = 'The Rakshak safety simulation was cancelled. No real payment was sent.'
     addDemoActivity({ kind: 'alert', title: 'Simulated payment stopped', detail: details, severity: 'medium' })
-    await postApi('/alerts', { title: 'Simulated payment stopped', detail: details, severity: 'medium' }).catch(() => null)
+    await postApi('/alerts', { title: 'Family safety check-in', request_id: crypto.randomUUID() }).catch(() => null)
     setPauseMessage('Stopped in the Rakshak simulation. No real payment was sent or blocked.')
   }
 
@@ -177,54 +179,109 @@ export function GuardianPage() {
   const activity = useSafetyActivity()
   const accountApiActive = Boolean(API_ORIGIN && window.localStorage.getItem('rakshak-auth-token'))
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [family, setFamily] = useState<Array<{ id: string; name: string; email: string; role: string; status: string; is_owner: boolean }>>([])
+  const [family, setFamily] = useState<Array<{ id: string; name: string; email: string; role: string; status: string; is_owner: boolean; expires_at?: string | null }>>([])
   const [inviteName, setInviteName] = useState('')
   const [inviteEmail, setInviteEmail] = useState('')
-  const [inviteToken, setInviteToken] = useState('')
-  const [familyMessage, setFamilyMessage] = useState('')
+  const [inviteCode, setInviteCode] = useState('')
+  const [createdCode, setCreatedCode] = useState('')
+  const [message, setMessage] = useState('')
+  const [busy, setBusy] = useState(false)
   const alerts = activity.filter(item => item.kind === 'alert' && !item.dismissed)
   const relatedActivity = activity.filter(item => item.kind === 'scan' || item.kind === 'payment').slice(0, 4)
-  const markReviewed = (item: ActivityRecord) => updateDemoActivity(item.id, { reviewed: true })
-  const dismiss = (item: ActivityRecord) => updateDemoActivity(item.id, { dismissed: true })
-  useEffect(() => {
-    if (!accountApiActive || !API_ORIGIN) return
-    const token = window.localStorage.getItem('rakshak-auth-token')
-    void fetch(`${API_ORIGIN}/api/family`, { headers: { Authorization: `Bearer ${token}` } }).then(response => response.ok ? response.json() : null).then(data => { if (data?.members) setFamily(data.members) }).catch(() => undefined)
+
+  const refreshFamily = useCallback(async () => {
+    if (!accountApiActive) return
+    try {
+      const data = await callApi('/family', 'GET')
+      if (data?.members) setFamily(data.members)
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not load family links.') }
   }, [accountApiActive])
-  const invite = async () => {
-    if (!inviteName.trim() || !inviteEmail.trim()) return
+  useEffect(() => {
+    if (!accountApiActive) return
+    let mounted = true
+    void callApi('/family', 'GET').then(data => { if (mounted && data?.members) setFamily(data.members) }).catch(error => { if (mounted) setMessage(error instanceof Error ? error.message : 'Could not load family links.') })
+    return () => { mounted = false }
+  }, [accountApiActive])
+
+  const createInvite = async () => {
+    if (!inviteName.trim() || !inviteEmail.trim() || busy) return
+    setBusy(true); setMessage('')
     try {
       const data = await postApi('/family/invitations', { name: inviteName, email: inviteEmail })
-      setInviteToken(data?.invite_token || '')
-      setFamilyMessage('Invitation created. Share the one-time invite code with your guardian through a trusted channel.')
-      setFamily([...family, data])
+      setCreatedCode(data?.invite_token || '')
+      setMessage('Invitation created for this email. Share the one-time code privately; email delivery is not configured.')
       setInviteName(''); setInviteEmail('')
-    } catch (error) { setFamilyMessage(error instanceof Error ? error.message : 'Could not create the invitation.') }
+      await refreshFamily()
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not create the invitation.') }
+    finally { setBusy(false) }
   }
-  const accept = async () => {
-    if (!inviteToken.trim()) return
+  const decideInvite = async (action: 'accept' | 'reject') => {
+    if (!inviteCode.trim() || busy) return
+    setBusy(true); setMessage('')
     try {
-      const data = await postApi('/family/invitations/accept', { token: inviteToken.trim() })
-      setFamilyMessage('Family link connected. High-risk alerts will now be visible to both accounts.')
-      setFamily([...family, data]); setInviteToken('')
-    } catch (error) { setFamilyMessage(error instanceof Error ? error.message : 'Could not accept the invitation.') }
+      await postApi('/family/invitations/' + action, { token: inviteCode.trim() })
+      setMessage(action === 'accept' ? 'Family link connected. High-risk safety summaries will appear in both accounts.' : 'Invitation declined.')
+      setInviteCode('')
+      await refreshFamily()
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not update the invitation.') }
+    finally { setBusy(false) }
+  }
+  const disconnect = async (id: string) => {
+    setBusy(true); setMessage('')
+    try {
+      await callApi('/family/' + encodeURIComponent(id), 'DELETE')
+      await refreshFamily()
+      setMessage('Family relationship updated.')
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not update the family relationship.') }
+    finally { setBusy(false) }
+  }
+  const updateRead = async (item: ActivityRecord) => {
+    try {
+      await callApi('/alerts/' + encodeURIComponent(item.id) + '/read', 'PATCH', { is_read: !item.reviewed })
+      window.dispatchEvent(new Event('rakshak:activity-change'))
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not update this alert.') }
+  }
+  const dismiss = async (item: ActivityRecord) => {
+    try {
+      await callApi('/history/' + encodeURIComponent(item.id), 'DELETE')
+      window.dispatchEvent(new Event('rakshak:activity-change'))
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not dismiss this alert.') }
+  }
+  const notifyFamily = async () => {
+    setBusy(true); setMessage('')
+    try {
+      const data = await postApi('/alerts', { title: 'Family safety check-in', request_id: crypto.randomUUID() })
+      setMessage(data?.recipients > 1 ? 'A private check-in was saved to connected family inboxes.' : 'Check-in saved to your inbox. No connected family account can receive it yet.')
+      window.dispatchEvent(new Event('rakshak:activity-change'))
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not create a family check-in.') }
+    finally { setBusy(false) }
   }
 
+  const connectedCount = family.filter(member => member.status === 'Connected').length
   return <>
-    <Heading eyebrow={accountApiActive ? 'FAMILY GUARDIAN · ACCOUNT-SCOPED' : 'FAMILY GUARDIAN · LOCAL FALLBACK'} title="Guardian protection" />
-    <section className="panel family-link-panel"><div className="panel-heading"><div><span className="section-kicker">PRIVATE FAMILY LINKS</span><h2>Connect a parent or guardian</h2></div><span className="demo-tag">{accountApiActive ? 'CONNECTED SERVICE' : 'SIGN IN TO CONNECT'}</span></div><p className="local-disclaimer">Family links use account email addresses and one-time invite codes. Rakshak shares alert summaries, not the original message or uploaded image.</p>{accountApiActive ? <><div className="family-link-form"><input value={inviteName} onChange={event => setInviteName(event.target.value)} placeholder="Guardian name" aria-label="Guardian name" /><input value={inviteEmail} onChange={event => setInviteEmail(event.target.value)} placeholder="Guardian email" type="email" aria-label="Guardian email" /><button className="secondary-btn" onClick={() => void invite()}>Create invite</button></div><div className="family-link-form"><input value={inviteToken} onChange={event => setInviteToken(event.target.value)} placeholder="Paste invite code to accept" aria-label="Family invite code" /><button className="secondary-btn" onClick={() => void accept()}>Accept invite</button></div>{inviteToken && <code className="invite-code">One-time invite code: {inviteToken}</code>}{familyMessage && <div className="success-state" role="status">{familyMessage}</div>}<div className="family-members">{family.map(member => <span key={member.id}><strong>{member.name}</strong><small>{member.role} · {member.status}</small></span>)}{family.length === 0 && <small>No linked family account yet.</small>}</div></> : <p>Sign in to create a multi-device family link. Without an account, alerts remain only in this browser.</p>}</section>
-    <section className="guardian-overview"><div className="guardian-person"><div className="member-avatar">AS</div><div><strong>Current account</strong><small>{accountApiActive ? 'Authenticated parent or guardian' : 'This browser'}</small></div><span className="member-status"><span /> {accountApiActive ? 'Connected' : 'Local only'}</span></div><div className="guardian-person"><div className="member-avatar">+</div><div><strong>{family.length ? `${family.length} linked account(s)` : 'No linked guardian'}</strong><small>High-risk summaries are shared after connection</small></div><span className="member-status"><span /> {family.length ? 'Connected' : 'Waiting'}</span></div></section>
-    <section className="panel guardian-alerts"><div className="panel-heading"><div><span className="section-kicker">{accountApiActive ? 'ACCOUNT-SCOPED ALERTS' : 'THIS DEVICE ONLY'}</span><h2>Family alerts</h2></div><span className="count-badge">{alerts.length}</span></div>
-      {alerts.map(item => <article className="guardian-alert" key={item.id}><span className={`severity ${item.severity || 'medium'}`}>{item.severity || 'medium'}</span><div className="guardian-alert-copy"><h3>{item.title}</h3><p>{item.detail}</p><small>{new Date(item.timestamp).toLocaleString()}</small>{item.reviewed && <span className="reviewed-label"><Check size={13} /> Reviewed</span>}{selectedId === item.id && <p className="alert-expanded">This alert contains a derived safety summary. The original message and image are not sent to linked accounts.</p>}</div><div className="alert-controls"><button className="secondary-btn" onClick={() => setSelectedId(selectedId === item.id ? null : item.id)}>{selectedId === item.id ? 'Hide details' : 'Details'}</button><button className="secondary-btn" onClick={() => markReviewed(item)} disabled={item.reviewed}>Mark reviewed</button><button className="text-btn" onClick={() => dismiss(item)} aria-label={`Dismiss ${item.title}`}><X size={15} /> Dismiss</button></div></article>)}
-      {alerts.length === 0 && <div className="empty-dashboard"><Bell size={22} /><strong>No active family alerts</strong><span>High-risk checks will appear here after a linked account sends an alert.</span></div>}
+    <Heading eyebrow="FAMILY GUARDIAN · ACCOUNT-SCOPED" title="Guardian protection" action={accountApiActive ? <button className="primary-btn" disabled={busy} onClick={() => void notifyFamily()}><Bell size={16} /> Request a check-in</button> : undefined} />
+    <section className="panel family-link-panel">
+      <div className="panel-heading"><div><span className="section-kicker">PRIVATE FAMILY LINKS</span><h2>Connect a parent or guardian</h2></div><span className="demo-tag">{accountApiActive ? 'ACCOUNT SERVICE' : 'SIGN IN TO CONNECT'}</span></div>
+      <p className="local-disclaimer">Invitations are addressed to an email and expire after 7 days. Share the one-time code privately; Rakshak does not email invitations yet. Only connected accounts receive alert summaries, never message or image contents.</p>
+      {accountApiActive ? <>
+        <div className="family-link-form"><input value={inviteName} onChange={event => setInviteName(event.target.value)} placeholder="Family member name" aria-label="Family member name" /><input value={inviteEmail} onChange={event => setInviteEmail(event.target.value)} placeholder="Family member email" type="email" aria-label="Family member email" /><button className="secondary-btn" disabled={busy || !inviteName.trim() || !inviteEmail.trim()} onClick={() => void createInvite()}>{busy ? 'Working…' : 'Create invite'}</button></div>
+        <div className="family-link-form"><input value={inviteCode} onChange={event => setInviteCode(event.target.value)} placeholder="One-time invite code" aria-label="Family invite code" /><button className="secondary-btn" disabled={busy || !inviteCode.trim()} onClick={() => void decideInvite('accept')}>Accept invite</button><button className="text-btn" disabled={busy || !inviteCode.trim()} onClick={() => void decideInvite('reject')}>Decline</button></div>
+        {createdCode && <div className="invite-code"><strong>One-time invite code</strong><code>{createdCode}</code><button className="text-btn" onClick={() => { void navigator.clipboard?.writeText(createdCode); setMessage('Invite code copied. Share it only with the intended family member.') }}>Copy code</button></div>}
+        {message && <div className="success-state" role="status">{message}</div>}
+        <div className="family-members">{family.map(member => <div className="family-member" key={member.id}><span><strong>{member.name}</strong><small>{member.email} · {member.role} · {member.status}{member.expires_at && member.status === 'Pending' ? ' · expires ' + new Date(member.expires_at).toLocaleDateString() : ''}</small></span>{member.status === 'Connected' || (member.status === 'Pending' && member.is_owner) ? <button className="text-btn" disabled={busy} onClick={() => void disconnect(member.id)}>{member.status === 'Pending' ? 'Revoke invite' : 'Remove'}</button> : null}</div>)}{family.length === 0 && <small>{busy ? 'Loading family links…' : 'No family links yet.'}</small>}</div>
+      </> : <p>Sign in and configure the account API to create a family link across devices.</p>}
     </section>
-    <section className="panel related-activity"><div className="panel-heading"><div><span className="section-kicker">RECENT CHECKS</span><h2>Family activity</h2></div><span className="demo-tag">LOCAL DEMO</span></div>
-      {relatedActivity.map(item => <div className="activity-row" key={item.id}><span className={`risk-label ${(item.risk_level || 'Safe').toLowerCase()}`}>{item.risk_level}</span><strong>{item.title}</strong><small>{item.detail}</small><time>{new Date(item.timestamp).toLocaleString()}</time></div>)}
-      {relatedActivity.length === 0 && <p className="empty-activity">No scan or payment activity recorded on this device yet.</p>}
+    <section className="guardian-overview"><div className="guardian-person"><div className="member-avatar">{connectedCount ? '✓' : '+'}</div><div><strong>{connectedCount ? connectedCount + ' connected account(s)' : 'No connected family member'}</strong><small>Connected accounts receive derived safety alerts</small></div><span className="member-status"><span /> {connectedCount ? 'Connected' : family.some(member => member.status === 'Pending') ? 'Pending invite' : 'Waiting'}</span></div></section>
+    <section className="panel guardian-alerts"><div className="panel-heading"><div><span className="section-kicker">{accountApiActive ? 'ACCOUNT-SCOPED ALERTS' : 'THIS DEVICE ONLY'}</span><h2>Family alerts</h2></div><span className="count-badge">{alerts.filter(item => !item.reviewed).length} unread</span></div>
+      {alerts.map(item => <article className="guardian-alert" key={item.id}><span className={'severity ' + (item.reviewed ? 'low' : item.severity || 'medium')}>{item.reviewed ? 'read' : item.severity || 'medium'}</span><div className="guardian-alert-copy"><h3>{item.title}</h3><p>{item.detail}</p><small>{new Date(item.timestamp).toLocaleString()}</small>{selectedId === item.id && <p className="alert-expanded">This alert contains a derived safety summary. The original message and image are not sent to linked accounts.</p>}</div><div className="alert-controls"><button className="secondary-btn" onClick={() => setSelectedId(selectedId === item.id ? null : item.id)}>{selectedId === item.id ? 'Hide details' : 'Details'}</button><button className="secondary-btn" onClick={() => void updateRead(item)}>{item.reviewed ? 'Mark unread' : 'Mark read'}</button><button className="text-btn" onClick={() => void dismiss(item)} aria-label={'Dismiss ' + item.title}><X size={15} /> Dismiss</button></div></article>)}
+      {alerts.length === 0 && <div className="empty-dashboard"><Bell size={22} /><strong>No active family alerts</strong><span>Safety check-ins and high-risk alerts from connected accounts appear here.</span></div>}
+    </section>
+    <section className="panel related-activity"><div className="panel-heading"><div><span className="section-kicker">RECENT CHECKS</span><h2>Recent activity</h2></div><span className="demo-tag">{accountApiActive ? 'ACCOUNT HISTORY' : 'THIS DEVICE'}</span></div>
+      {relatedActivity.map(item => <div className="activity-row" key={item.id}><span className={'risk-label ' + (item.risk_level || 'Safe').toLowerCase()}>{item.risk_level}</span><strong>{item.title}</strong><small>{item.detail}</small><time>{new Date(item.timestamp).toLocaleString()}</time></div>)}
+      {relatedActivity.length === 0 && <p className="empty-activity">No scan or payment activity recorded yet.</p>}
     </section>
   </>
 }
-
 export function DigitalArrestPage() {
   const [message, setMessage] = useState('')
   const [analysis, setAnalysis] = useState<ScanResult | null>(null)
@@ -240,7 +297,7 @@ export function DigitalArrestPage() {
     addDemoActivity({ kind: 'alert', title: 'Digital arrest safety check requested', detail, severity: 'high' })
     const token = window.localStorage.getItem('rakshak-auth-token')
     const savedToAccount = API_ORIGIN && token
-      ? await postApi('/alerts', { title: 'Digital arrest safety check requested', detail, severity: 'high' }).then(Boolean).catch(() => false)
+      ? await postApi('/alerts', { title: 'Digital arrest safety check requested', request_id: crypto.randomUUID() }).then(Boolean).catch(() => false)
       : false
     setAlertCreated(true)
     setAlertStatus(savedToAccount ? 'Saved to your authenticated account.' : 'Saved in this browser only; server delivery was not confirmed.')
@@ -359,18 +416,19 @@ export function UrlScannerPage() {
     setLoading(true)
     let domain: string | null = null
     try {
-      let checked: UrlResult
+      try {
+        const candidate = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(input) ? input : `https://${input}`)
+        const { getDomain } = await import('tldts')
+        domain = getDomain(candidate.hostname)
+      } catch {
+        setError('Public-suffix lookup unavailable. Showing basic URL structure findings only.')
+      }
+      let checked = analyzeUrl(input, domain)
       if (accountApiActive) {
-        checked = await postApi('/urls/check', { value: input }) as UrlResult
-      } else {
-        try {
-          const candidate = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(input) ? input : `https://${input}`)
-          const { getDomain } = await import('tldts')
-          domain = getDomain(candidate.hostname)
-        } catch {
-          setError('Public-suffix lookup unavailable. Showing URL structure findings only.')
-        }
-        checked = analyzeUrl(input, domain)
+        const remote = await postApi('/urls/check', { value: input, registrable_domain: domain }) as UrlResult
+        const findings = [...new Map([...remote.findings, ...checked.findings].map(finding => [finding.code, finding])).values()]
+        const score = Math.max(remote.risk_score, checked.risk_score)
+        checked = { ...remote, findings, risk_score: score, risk_level: score >= 65 ? 'Dangerous' : score >= 30 ? 'Suspicious' : 'Safe', risk_tier: score >= 85 ? 'Critical' : score >= 65 ? 'High' : score >= 30 ? 'Medium' : 'Low', explanation: findings.map(finding => finding.explanation).join(' ') || checked.explanation, registrable_domain: remote.registrable_domain || domain }
       }
       setResult(checked)
       if (!accountApiActive) addDemoActivity({ kind: 'scan', title: checked.category, detail: `${checked.risk_tier} · ${checked.risk_score}/100 · URL structure`, risk_level: checked.risk_level, risk_score: checked.risk_score, findings: checked.findings.map(finding => finding.title), explanation: checked.explanation })
@@ -384,7 +442,7 @@ export function UrlScannerPage() {
   return <>
     <Heading eyebrow="PHISHING URL SCANNER · OFFLINE CHECK" title="Inspect a link before opening it" />
     <div className="url-scanner-grid"><section className="panel url-input-panel"><p className="local-disclaimer">Rakshak parses the text only. It never opens the URL, checks a live reputation feed, or verifies a TLS certificate.</p><label htmlFor="url-check">Suspicious URL</label><input id="url-check" value={value} onChange={event => setValue(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') void check() }} placeholder="https://example.com/account" />{error && <div className="error-state" role="alert">{error}</div>}<button className="primary-btn full" disabled={loading || !value.trim()} onClick={() => void check()}>{loading ? 'Inspecting structure…' : 'Inspect URL structure'} <ShieldCheck size={16} /></button><div className="scenario-shortcuts"><span>Fictional demo links</span>{demos.map(([label, sample]) => <button key={label} disabled={loading} onClick={() => { setValue(sample); void check(sample) }}>{label}</button>)}</div></section>
-      <section className="panel url-result-panel" aria-live="polite"><div className="panel-heading"><div><span className="section-kicker">NO NETWORK LOOKUP</span><h2>Domain analysis</h2></div><span className="demo-tag">OFFLINE</span></div>{result ? <><div className={`url-score ${tierColor}`}><div><strong>{result.risk_score}</strong><span>/100</span></div><b>{result.risk_tier} risk</b></div><div className="domain-summary"><span>Hostname</span><strong>{result.hostname || 'Could not parse'}</strong></div><p>{result.explanation}</p><div className="finding-list">{result.findings.map(finding => <FindingCard finding={finding} key={finding.code} />)}{result.findings.length === 0 && <p>No obvious structural warning was detected. This does not prove a site is safe.</p>}</div><div className="url-limitations"><span>Certificate checked: No</span><span>Threat feed checked: No</span><span>URL opened: No</span></div><div className="next-steps"><h4>Recommended next step</h4>{result.recommended_next_steps.map(step => <div key={step}><ShieldCheck size={15} /><span>{step}</span></div>)}</div></> : <div className="empty-result"><ShieldCheck /><h3>Paste a link to inspect</h3><p>We will analyze visible URL structure only, without visiting it.</p></div>}</section></div>
+      <section className="panel url-result-panel" aria-live="polite"><div className="panel-heading"><div><span className="section-kicker">NO NETWORK LOOKUP</span><h2>Domain analysis</h2></div><span className="demo-tag">OFFLINE</span></div>{result ? <><div className={`url-score ${tierColor}`}><div><strong>{result.risk_score}</strong><span>/100</span></div><b>{result.risk_tier} risk</b></div><div className="domain-summary"><span>Hostname</span><strong>{result.hostname || 'Could not parse'}</strong></div><p>{result.explanation}</p><div className="finding-list">{result.findings.map(finding => <FindingCard finding={finding} key={finding.code} />)}{result.findings.length === 0 && <p>No obvious structural warning was detected. This does not prove a site is safe.</p>}</div><div className="url-limitations"><span>Certificate checked: No</span><span>Reputation: {result.reputation_provider === 'not_configured' ? 'Not configured' : 'Provider available'}</span><span>Reputation lookup: {result.reputation_lookup_at ? new Date(result.reputation_lookup_at).toLocaleString() : 'Not performed'}</span><span>Structure checked: {result.checked_at ? new Date(result.checked_at).toLocaleString() : 'Not recorded'}</span><span>URL opened: No</span></div><div className="next-steps"><h4>Recommended next step</h4>{result.recommended_next_steps.map(step => <div key={step}><ShieldCheck size={15} /><span>{step}</span></div>)}</div></> : <div className="empty-result"><ShieldCheck /><h3>Paste a link to inspect</h3><p>We will analyze visible URL structure only, without visiting it.</p></div>}</section></div>
   </>
 }
 
@@ -466,23 +524,59 @@ export function EmergencyPage() {
   </>
 }
 
-export function ProductInfoPage({ type }: { type: 'about' | 'privacy' }) {
+export function ProductInfoPage({ type }: { type: 'about' | 'privacy' | 'terms' }) {
   const isPrivacy = type === 'privacy'
-  return <><Heading eyebrow="RAKSHAK · TRANSPARENCY" title={isPrivacy ? 'Privacy and data use' : 'About Rakshak'} /><section className="panel info-page"><h2>{isPrivacy ? 'What this demo stores' : 'Think Before You Click. Verify Before You Pay.'}</h2>{isPrivacy ? <><p>When running without a configured API, scan summaries, risk scores, and demo alerts are stored in this browser’s local storage. Raw message text is not added to dashboard history by the current local flow.</p><p>Clearing this browser’s site data removes those local records. The demo has no account-level isolation, shared family sync, or cloud database.</p><p>If a backend URL is configured, request data is sent to that API. The current backend is not ready for sensitive production data; do not enter credentials, OTPs, UPI PINs, or banking passwords.</p></> : <><p>Rakshak is a digital safety education and screening demo for suspicious messages, URLs, and UPI payment requests.</p><p>Its offline rules explain patterns to check. A risk score is not confirmation that something is malicious or safe. Rakshak does not contact banks, verify payment recipients, inspect TLS certificates, use a live threat-intelligence feed, or block transactions.</p><p>For suspected financial fraud, use your bank’s official contact channels and India’s official cybercrime reporting service.</p></>}</section></>
+  const isTerms = type === 'terms'
+  const title = isPrivacy ? 'Privacy and data use' : isTerms ? 'Terms of use' : 'About Rakshak'
+  return <><Heading eyebrow="RAKSHAK · TRANSPARENCY" title={title} /><section className="panel info-page">
+    {isPrivacy ? <>
+      <h2>What Rakshak stores and sends</h2>
+      <p>Screenshot OCR runs in your browser. The image itself is not uploaded. When you submit extracted or pasted text to the configured API, the text is processed for that request; history stores derived scores, categories, findings, and explanations rather than the original text.</p>
+      <p>Account history, family links, and alerts are stored by the configured Rakshak API. Family alerts contain a short safety summary, not the original message, image, URL, OTP, UPI PIN, or password. With no account API, the explicitly limited demo stores activity only in this browser.</p>
+      <p>If an AI second-opinion provider is configured by the operator, submitted message text may be sent to that provider. The rules-only screen works without AI. Never enter an OTP, UPI PIN, password, or full banking credential.</p>
+    </> : isTerms ? <>
+      <h2>Use Rakshak as a screening aid</h2>
+      <p>Rakshak provides heuristic indicators and general safety guidance. It is not a guarantee, a bank or payment-provider verifier, legal or financial advice, a transaction blocker, or an emergency service.</p>
+      <p>Verify urgent requests independently through contact details you find yourself. You remain responsible for deciding whether to proceed. Do not use Rakshak to submit passwords, OTPs, UPI PINs, card security codes, or other credentials.</p>
+      <p>Family alerts are available only to authenticated, connected accounts. Invite codes should be shared privately with the intended person. Email delivery and push notifications are not available unless explicitly configured.</p>
+    </> : <>
+      <h2>Think Before You Click. Verify Before You Pay.</h2>
+      <p>Rakshak helps families screen suspicious messages, URLs, and payment requests, explain warning signs, and request a second opinion from a linked family member.</p>
+      <p>Its deterministic rules work without an AI service. URL analysis is structural unless a reputation provider is explicitly configured. Rakshak does not verify recipients with banks, inspect certificates, open submitted links, or block transactions.</p>
+      <p>For suspected financial fraud in India, contact your bank through its official app or card and report through the official cybercrime channels.</p>
+    </>}
+  </section></>
 }
-
 export function HistoryPage() {
   const activity = useSafetyActivity()
-  const [filter, setFilter] = useState('All')
+  const [riskFilter, setRiskFilter] = useState('All')
+  const [typeFilter, setTypeFilter] = useState('All')
+  const [search, setSearch] = useState('')
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [error, setError] = useState('')
   const accountApiActive = Boolean(API_ORIGIN && window.localStorage.getItem('rakshak-auth-token'))
-  const visible = activity.filter(item => filter === 'All' || item.risk_level === filter)
-  const counts = (risk: string) => activity.filter(item => item.risk_level === risk).length
+  const records = activity.filter(item => item.kind === 'scan' || item.kind === 'payment')
+  const visible = activity.filter(item =>
+    (riskFilter === 'All' || item.risk_level === riskFilter) &&
+    (typeFilter === 'All' || item.kind === typeFilter) &&
+    (!search.trim() || (item.title + ' ' + item.detail).toLowerCase().includes(search.trim().toLowerCase()))
+  )
+  const counts = (risk: string) => records.filter(item => item.risk_level === risk).length
+  const deleteRecord = async (id: string) => {
+    setError('')
+    try {
+      if (accountApiActive) {
+        await callApi('/history/' + encodeURIComponent(id), 'DELETE')
+        window.dispatchEvent(new Event('rakshak:activity-change'))
+      } else updateDemoActivity(id, { dismissed: true })
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not delete this record.') }
+  }
   return <>
-    <Heading eyebrow={accountApiActive ? 'PRIVATE ACCOUNT HISTORY · SQLITE' : 'LOCAL ACTIVITY · THIS DEVICE ONLY'} title="History & risk distribution" />
-    <section className="history-stats"><article><span>Checks recorded</span><strong>{activity.length}</strong></article><article><span>Dangerous</span><strong className="red-text">{counts('Dangerous')}</strong></article><article><span>Suspicious</span><strong className="amber-text">{counts('Suspicious')}</strong></article><article><span>Safe</span><strong className="green-text">{counts('Safe')}</strong></article></section>
-    <section className="panel"><div className="table-tools"><h2>Recorded activity</h2><select value={filter} onChange={event => setFilter(event.target.value)}><option>All</option><option>Safe</option><option>Suspicious</option><option>Dangerous</option></select></div>
-      {visible.length ? <div className="activity-table">{visible.map(item => <div className="history-record" key={item.id}><button className="activity-row" aria-expanded={selectedId === item.id} onClick={() => setSelectedId(selectedId === item.id ? null : item.id)}><time>{new Date(item.timestamp).toLocaleString()}</time><strong>{item.title}</strong><span>{item.kind}</span><span className={`risk-label ${(item.risk_level || 'Safe').toLowerCase()}`}>{item.risk_level || 'Alert'}</span><span>{item.risk_score === undefined ? '—' : `${item.risk_score}/100`}</span></button>{selectedId === item.id && <div className="history-detail"><p>{item.explanation || item.detail}</p>{item.findings && item.findings.length > 0 && <ul>{item.findings.map(finding => <li key={finding}>{finding}</li>)}</ul>}</div>}</div>)}</div> : <div className="empty-dashboard"><Activity size={22} /><strong>No matching activity yet</strong><span>Complete a guided scenario to create local demo activity.</span></div>}
+    <Heading eyebrow={accountApiActive ? 'PRIVATE ACCOUNT HISTORY' : 'LOCAL ACTIVITY · THIS DEVICE ONLY'} title="History & risk distribution" />
+    <section className="history-stats"><article><span>Checks recorded</span><strong>{records.length}</strong></article><article><span>Dangerous</span><strong className="red-text">{counts('Dangerous')}</strong></article><article><span>Suspicious</span><strong className="amber-text">{counts('Suspicious')}</strong></article><article><span>Safe</span><strong className="green-text">{counts('Safe')}</strong></article></section>
+    <section className="panel"><div className="table-tools history-tools"><h2>Recorded activity</h2><input aria-label="Search activity" placeholder="Search activity" value={search} onChange={event => setSearch(event.target.value)} /><select aria-label="Filter by risk" value={riskFilter} onChange={event => setRiskFilter(event.target.value)}><option>All</option><option>Safe</option><option>Suspicious</option><option>Dangerous</option></select><select aria-label="Filter by activity type" value={typeFilter} onChange={event => setTypeFilter(event.target.value)}><option value="All">All types</option><option value="scan">Messages and URLs</option><option value="payment">UPI checks</option><option value="alert">Alerts</option><option value="report">Reports</option></select></div>
+      {error && <div className="error-state" role="alert">{error}</div>}
+      {visible.length ? <div className="activity-table">{visible.map(item => <div className="history-record" key={item.id}><div className="activity-row history-row"><button className="history-open" aria-expanded={selectedId === item.id} onClick={() => setSelectedId(selectedId === item.id ? null : item.id)}><time>{new Date(item.timestamp).toLocaleString()}</time><strong>{item.title}</strong><span>{item.kind}</span><span className={'risk-label ' + (item.risk_level || 'Safe').toLowerCase()}>{item.risk_level || 'Alert'}</span><span>{item.risk_score === undefined ? '—' : item.risk_score + '/100'}</span></button>{accountApiActive && <button className="text-btn history-delete" onClick={() => void deleteRecord(item.id)} aria-label={'Delete ' + item.title}><Trash2 size={15} /> Delete</button>}</div>{selectedId === item.id && <div className="history-detail"><p>{item.explanation || item.detail}</p>{item.findings && item.findings.length > 0 && <ul>{item.findings.map(finding => <li key={finding}>{finding}</li>)}</ul>}</div>}</div>)}</div> : <div className="empty-dashboard"><Activity size={22} /><strong>No matching activity yet</strong><span>{accountApiActive ? 'Your account history will appear here after a safety check.' : 'Local demo checks are kept on this device only.'}</span></div>}
     </section>
   </>
 }

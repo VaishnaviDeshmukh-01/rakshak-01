@@ -35,6 +35,9 @@ export type UrlResult = ExplainableResult & {
   registrable_domain: string | null
   certificate_checked: false
   threat_feed_checked: false
+  reputation_provider?: string
+  reputation_lookup_at?: string | null
+  checked_at?: string
 }
 
 export type PaymentInput = {
@@ -173,6 +176,9 @@ export function analyzeUrl(input: string, registrableDomain?: string | null): Ur
     registrable_domain: parsed ? registrableDomain || parsed.hostname.split('.').slice(-2).join('.') : null,
     certificate_checked: false,
     threat_feed_checked: false,
+    reputation_provider: 'not_configured',
+    reputation_lookup_at: null,
+    checked_at: new Date().toISOString(),
   }
 }
 
@@ -190,11 +196,16 @@ export function analyzeMessage(text: string): ScanResult {
     if (matched) evidence.push(...matched)
   }
 
-  if (hasTerm(sample, ['police', 'cbi', 'crime branch', 'customs officer', 'court officer']) && hasTerm(sample, ['arrest', 'arresting', 'digital arrest', 'under investigation', 'case against you'])) {
+  const authorityClaim = hasTerm(sample, ['police', 'cbi', 'crime branch', 'customs officer', 'court officer', 'income tax', 'ed officer', 'narcotics bureau', 'cyber cell'])
+  const arrestClaim = hasTerm(sample, ['arrest', 'arresting', 'digital arrest', 'under investigation', 'case against you'])
+  if (authorityClaim && arrestClaim) {
     add({ code: 'authority-arrest', title: 'Authority impersonation and arrest threat', explanation: 'Scammers can pretend to be police or investigators and use arrest threats to make people act without checking.', severity: 'high', points: 30 }, 'Fear and authority pressure', ['authority claim', 'arrest or investigation claim'])
     if (hasTerm(sample, ['video call', 'stay on the call', 'do not tell anyone', 'stay alone', 'isolate'])) {
       add({ code: 'isolation-pressure', title: 'Isolation or video-call pressure', explanation: 'Pressure to stay on a call or keep the situation secret can stop someone asking family for help.', severity: 'high', points: 18 }, 'Isolation', ['video call or secrecy instruction'])
     }
+  }
+  if (authorityClaim && !arrestClaim && money && urgency) {
+    add({ code: 'authority-payment-pressure', title: 'Authority impersonation with urgent payment pressure', explanation: 'A request to urgently transfer money while claiming government or police authority should be verified through an independently found official channel.', severity: 'high', points: 28 }, 'Authority pressure and urgency', ['government or police identity claim', 'urgent money request'])
   }
 
   if (hasTerm(sample, ['kyc', 'know your customer']) && hasTerm(sample, ['expire', 'update', 'suspend', 'block', 'verify', 'limited'])) {
@@ -209,8 +220,11 @@ export function analyzeMessage(text: string): ScanResult {
   if (hasTerm(sample, ['customer support', 'customer care', 'helpline', 'support agent']) && hasTerm(sample, ['anydesk', 'screen share', 'remote access', 'refund', 'install this app'])) {
     add({ code: 'fake-support-remote', title: 'Support impersonation with remote-access or refund pretext', explanation: 'Unsolicited support contacts that ask for remote access or use a refund story can expose accounts and payment apps.', severity: 'high', points: 28 }, 'Trust exploitation', ['support identity', 'remote access or refund request'])
   }
-  if (hasTerm(sample, ['lottery', 'prize winner', 'you have won', 'claim your reward']) && money) {
+  if (hasTerm(sample, ['lottery', 'prize winner', 'you have won', 'claim your reward', 'reward credited']) && money) {
     add({ code: 'reward-fee', title: 'Prize or reward tied to payment', explanation: 'A request to pay a fee to receive an unexpected prize or reward is a common fraud pattern.', severity: 'high', points: 26 }, 'Reward bait and financial pressure', ['prize or reward claim', 'payment request'])
+  }
+  if (hasTerm(sample, ['refund', 'cashback', 'reversal']) && hasTerm(sample, ['pay fee', 'processing fee', 'transfer', 'send money', 'scan qr', 'scan this qr', 'enter upi pin', 'pay first'])) {
+    add({ code: 'refund-payment-request', title: 'Refund claim paired with a payment or credential request', explanation: 'A refund should not require sending money or sharing credentials. Verify through the provider’s official app or contact channel.', severity: 'high', points: 32 }, 'Refund bait and payment manipulation', ['refund or reversal claim', 'payment or credential request'])
   }
   if (hasTerm(sample, ['job offer', 'work from home', 'joining fee', 'registration fee', 'earn per day', 'data entry job']) && hasTerm(sample, ['fee', 'deposit', 'guaranteed', 'pay', 'payment'])) {
     add({ code: 'job-fee', title: 'Job offer requests upfront payment', explanation: 'A job offer that asks applicants to pay a joining, training, or registration fee deserves independent verification.', severity: 'high', points: 24 }, 'Opportunity pressure', ['job offer', 'upfront payment'])

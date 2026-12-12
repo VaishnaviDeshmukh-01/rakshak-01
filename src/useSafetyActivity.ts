@@ -13,6 +13,7 @@ type StoredEvent = {
   findings: Array<{ title: string }>
   explanation: string
   severity?: ActivityRecord['severity']
+  is_read?: boolean
   timestamp: string
 }
 
@@ -35,13 +36,15 @@ function asActivity(event: StoredEvent): ActivityRecord {
     risk_score: event.risk_score,
     risk_level: event.risk_level,
     severity: event.severity,
+    reviewed: event.is_read,
     findings: event.findings?.map(finding => finding.title) || [],
     explanation: event.explanation,
   }
 }
 
 export function useSafetyActivity(): ActivityRecord[] {
-  const [activity, setActivity] = useState<ActivityRecord[]>(() => getDemoActivity())
+  const accountMode = Boolean(API_ORIGIN && window.localStorage.getItem('rakshak-auth-token'))
+  const [activity, setActivity] = useState<ActivityRecord[]>(() => accountMode ? [] : getDemoActivity())
 
   useEffect(() => {
     let active = true
@@ -70,16 +73,18 @@ export function useSafetyActivity(): ActivityRecord[] {
         }))
         if (active) setActivity([...history.events.map(asActivity), ...reportEvents].sort((a, b) => b.timestamp.localeCompare(a.timestamp)))
       } catch {
-        if (active) setActivity(getDemoActivity())
+        if (active) setActivity(accountMode ? [] : getDemoActivity())
       }
     }
     void refresh()
+    const poll = window.setInterval(() => void refresh(), 15000)
     const unsubscribe = subscribeDemoActivity(() => void refresh())
     return () => {
       active = false
+      window.clearInterval(poll)
       unsubscribe()
     }
-  }, [])
+  }, [accountMode])
 
   return activity
 }

@@ -89,7 +89,8 @@ def test_family_link_fan_outs_alerts_to_connected_account():
     assert alert.status_code == 200
     assert alert.json()['recipients'] == 2
     guardian_alerts = client.get('/api/alerts', headers=guardian_headers).json()['alerts']
-    assert any(item['title'] == 'High-risk test alert' for item in guardian_alerts)
+    assert any(item['title'] == 'Family safety check-in' for item in guardian_alerts)
+    assert all('Review this safety event.' not in item['explanation'] for item in guardian_alerts)
 
 
 def test_high_risk_scan_automatically_creates_privacy_preserving_family_alert():
@@ -107,6 +108,67 @@ def test_high_risk_scan_automatically_creates_privacy_preserving_family_alert():
     assert scan.status_code == 200
     assert any(alert['severity'] == 'high' for alert in alerts)
     assert raw_message not in str(alerts)
+
+
+def test_family_invite_reject_and_revoke_are_authorized():
+    owner_headers = auth_headers()
+    pending_email = f'reject-{uuid4().hex}@example.test'
+    pending = client.post('/api/family/invitations', json={'name': 'Invitee', 'email': pending_email}, headers=owner_headers).json()
+    invitee = client.post('/api/auth/register', json={'name': 'Invitee', 'email': pending_email, 'password': 'linked-password-123', 'role': 'Guardian'}).json()
+    invitee_headers = {'Authorization': f"Bearer {invitee['token']}"}
+    rejected = client.post('/api/family/invitations/reject', json={'token': pending['invite_token']}, headers=invitee_headers)
+    assert rejected.status_code == 200
+    assert client.post('/api/family/invitations/accept', json={'token': pending['invite_token']}, headers=invitee_headers).status_code == 400
+
+    revoke_email = f'revoke-{uuid4().hex}@example.test'
+    revoke = client.post('/api/family/invitations', json={'name': 'Invitee', 'email': revoke_email}, headers=owner_headers).json()
+    assert client.delete(f"/api/family/{revoke['id']}", headers=invitee_headers).status_code == 404
+    assert client.delete(f"/api/family/{revoke['id']}", headers=owner_headers).status_code == 200
+    assert client.post('/api/family/invitations/accept', json={'token': revoke['invite_token']}, headers=invitee_headers).status_code == 400
+
+
+def test_alert_read_state_and_history_deletion_are_account_scoped():
+    owner_headers = auth_headers()
+    other_headers = auth_headers()
+    created = client.post('/api/alerts', json={'title': 'Family safety check-in', 'request_id': str(uuid4())}, headers=owner_headers)
+    alert = client.get('/api/alerts', headers=owner_headers).json()['alerts'][0]
+    assert created.status_code == 200
+    assert alert['is_read'] is False
+    assert client.patch(f"/api/alerts/{alert['id']}/read", json={'is_read': True}, headers=owner_headers).json()['is_read'] is True
+    assert client.patch(f"/api/alerts/{alert['id']}/read", json={'is_read': True}, headers=other_headers).status_code == 404
+    assert client.delete(f"/api/history/{alert['id']}", headers=other_headers).status_code == 404
+    assert client.delete(f"/api/history/{alert['id']}", headers=owner_headers).status_code == 200
+
+
+def test_alert_retry_with_same_request_id_is_idempotent_and_does_not_store_private_details():
+    headers = auth_headers()
+    request_id = str(uuid4())
+    private_text = 'OTP 123456 and UPI PIN 9876 must not appear in this alert'
+    for _ in range(2):
+        response = client.post('/api/alerts', json={'title': 'Family safety check-in', 'detail': private_text, 'request_id': request_id}, headers=headers)
+        assert response.status_code == 200
+    alerts = client.get('/api/alerts', headers=headers).json()['alerts']
+    assert sum(alert['title'] == 'Family safety check-in' and 'OTP 123456' not in alert['explanation'] for alert in alerts) == 1
+
+
+def test_high_risk_upi_check_creates_alert_for_sender_and_connected_guardian():
+    owner_headers = auth_headers()
+    guardian_email = f'upi-alert-{uuid4().hex}@example.test'
+    invite = client.post('/api/family/invitations', json={'name': 'Guardian', 'email': guardian_email}, headers=owner_headers).json()
+    guardian = client.post('/api/auth/register', json={'name': 'Guardian', 'email': guardian_email, 'password': 'linked-password-123', 'role': 'Guardian'}).json()
+    guardian_headers = {'Authorization': f"Bearer {guardian['token']}"}
+    assert client.post('/api/family/invitations/accept', json={'token': invite['invite_token']}, headers=guardian_headers).status_code == 200
+    payment = client.post('/api/upi/check', json={'value': 'upi://pay?pa=unknown%40upi&pn=Unknown&am=50000&tn=urgent%20refund%20fee', 'recipient_familiar': False}, headers=owner_headers)
+    assert payment.status_code == 200
+    assert any('High-risk payment check' == alert['title'] for alert in client.get('/api/alerts', headers=owner_headers).json()['alerts'])
+    assert any('High-risk payment check' == alert['title'] for alert in client.get('/api/alerts', headers=guardian_headers).json()['alerts'])
+
+
+def test_upi_payment_description_detects_urgent_refund_context():
+    response = client.post('/api/upi/check', json={'value': 'upi://pay?pa=merchant%40upi&pn=Merchant&am=500&tn=urgent%20refund%20processing%20fee'}, headers=auth_headers())
+    assert response.status_code == 200
+    assert 'Payment context contains common scam pretexts' in response.json()['red_flags']
+    assert 'Urgent payment pressure in the payment description' in response.json()['red_flags']
 
 
 def test_fake_kyc_and_otp_patterns_are_flagged():

@@ -1,7 +1,7 @@
 import json
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine, func, inspect, select, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
@@ -11,6 +11,8 @@ if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
 elif DATABASE_URL.startswith("postgresql://"):
     DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
+if (os.getenv("RENDER", "").lower() == "true" or os.getenv("ENVIRONMENT", "").lower() == "production") and DATABASE_URL.startswith("sqlite"):
+    raise RuntimeError("Production requires a managed PostgreSQL DATABASE_URL; SQLite fallback is disabled.")
 _engine_options = {"connect_args": {"check_same_thread": False}} if DATABASE_URL.startswith("sqlite") else {}
 engine = create_engine(DATABASE_URL, pool_pre_ping=True, **_engine_options)
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
@@ -31,6 +33,8 @@ class SafetyEvent(Base):
     risk_level: Mapped[str] = mapped_column(String(24), index=True)
     risk_tier: Mapped[str] = mapped_column(String(24))
     severity: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    is_read: Mapped[bool] = mapped_column(default=False, nullable=False)
+    source_event_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
     findings_json: Mapped[str] = mapped_column(Text, default="[]")
     explanation: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
@@ -83,6 +87,7 @@ class FamilyLink(Base):
     invite_token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 Base.metadata.create_all(engine)
@@ -93,9 +98,17 @@ with engine.begin() as connection:
         connection.execute(text("CREATE INDEX IF NOT EXISTS ix_safety_events_owner_id ON safety_events (owner_id)"))
     if "severity" not in existing_columns:
         connection.execute(text("ALTER TABLE safety_events ADD COLUMN severity VARCHAR(24)"))
+    if "is_read" not in existing_columns:
+        connection.execute(text("ALTER TABLE safety_events ADD COLUMN is_read BOOLEAN NOT NULL DEFAULT FALSE"))
+    if "source_event_id" not in existing_columns:
+        connection.execute(text("ALTER TABLE safety_events ADD COLUMN source_event_id VARCHAR(100)"))
+    connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_safety_event_source_per_owner ON safety_events (owner_id, source_event_id)"))
+    link_columns = {column["name"] for column in inspect(engine).get_columns("family_links")}
+    if "expires_at" not in link_columns:
+        connection.execute(text("ALTER TABLE family_links ADD COLUMN expires_at TIMESTAMP"))
 
 
-def record_safety_event(event_type: str, result: dict, owner_id: str) -> dict:
+def record_safety_event(event_type: str, result: dict, owner_id: str, source_event_id: str | None = None) -> dict:
     findings = result.get("findings", [])
     safe_findings = [{
         "code": str(item.get("code", "indicator"))[:80],
@@ -104,6 +117,11 @@ def record_safety_event(event_type: str, result: dict, owner_id: str) -> dict:
         "severity": str(item.get("severity", "info"))[:20],
         "points": max(0, min(100, int(item.get("points", 0)))),
     } for item in findings[:20]]
+    if source_event_id:
+        with SessionLocal() as session:
+            existing = session.scalar(select(SafetyEvent).where(SafetyEvent.owner_id == owner_id, SafetyEvent.source_event_id == source_event_id))
+            if existing:
+                return serialize_event(existing)
     event = SafetyEvent(
         id=str(uuid.uuid4()),
         owner_id=owner_id,
@@ -115,6 +133,8 @@ def record_safety_event(event_type: str, result: dict, owner_id: str) -> dict:
         severity=str(result.get("severity", ""))[:24] or None,
         findings_json=json.dumps(safe_findings),
         explanation=str(result.get("explanation", ""))[:2000],
+        is_read=bool(result.get("is_read", False)),
+        source_event_id=source_event_id,
     )
     with SessionLocal() as session:
         session.add(event)
@@ -135,6 +155,7 @@ def serialize_event(event: SafetyEvent) -> dict:
         "findings": json.loads(event.findings_json),
         "explanation": event.explanation,
         "timestamp": event.created_at.isoformat(),
+        "is_read": event.is_read,
     }
 
 
@@ -183,20 +204,41 @@ def list_community_reports(owner_id: str) -> list[dict]:
         return [{"id": report.id, "kind": report.kind, "value": report.value, "count": report.count, "created_at": report.created_at.isoformat()} for report in reports]
 
 
-def create_family_invitation(owner_id: str, invited_email: str, invited_name: str, token_hash: str) -> dict:
+def create_family_invitation(owner_id: str, invited_email: str, invited_name: str, invited_role: str, token_hash: str) -> dict:
+    now = datetime.now(timezone.utc)
     with SessionLocal() as session:
-        link = FamilyLink(owner_id=owner_id, invited_email=invited_email, invited_name=invited_name, invite_token_hash=token_hash)
-        session.add(link)
+        link = session.scalar(select(FamilyLink).where(FamilyLink.owner_id == owner_id, FamilyLink.invited_email == invited_email))
+        if link is not None and link.status not in {"Revoked", "Rejected", "Expired", "Removed"}:
+            raise ValueError("An active family invitation or relationship already exists for this email.")
+        if link is None:
+            link = FamilyLink(owner_id=owner_id, invited_email=invited_email, invited_name=invited_name, role=invited_role, invite_token_hash=token_hash)
+            session.add(link)
+        else:
+            link.member_id = None
+            link.invited_name = invited_name
+            link.role = invited_role
+            link.status = "Pending"
+            link.invite_token_hash = token_hash
+            link.created_at = now
+            link.accepted_at = None
+        link.expires_at = now + timedelta(days=7)
         session.commit()
         session.refresh(link)
         return {"id": link.id, "email": link.invited_email, "name": link.invited_name, "role": link.role, "status": link.status, "created_at": link.created_at.isoformat()}
 
 
-def accept_family_invitation(token_hash: str, member_id: str, member_email: str) -> dict | None:
+def accept_family_invitation(token_hash: str, member_id: str, member_email: str, member_role: str) -> dict | None:
     with SessionLocal() as session:
         link = session.scalar(select(FamilyLink).where(FamilyLink.invite_token_hash == token_hash, FamilyLink.status == "Pending"))
-        if link is None or link.invited_email != member_email:
+        if link is None or link.invited_email != member_email or link.role != member_role:
             return None
+        expiry = link.expires_at
+        if expiry:
+            expiry = expiry.replace(tzinfo=timezone.utc) if expiry.tzinfo is None else expiry
+            if expiry <= datetime.now(timezone.utc):
+                link.status = "Expired"
+                session.commit()
+                return None
         link.member_id = member_id
         link.status = "Connected"
         link.accepted_at = datetime.now(timezone.utc)
@@ -211,8 +253,56 @@ def list_family_links(user_id: str) -> list[dict]:
         for link in links:
             other_id = link.member_id if link.owner_id == user_id else link.owner_id
             other = session.get(UserAccount, other_id) if other_id else None
-            result.append({"id": link.id, "name": other.name if other else link.invited_name, "email": other.email if other else link.invited_email, "role": link.role, "status": link.status, "is_owner": link.owner_id == user_id})
+            result.append({"id": link.id, "name": other.name if other else link.invited_name, "email": other.email if other else link.invited_email, "role": link.role, "status": link.status, "is_owner": link.owner_id == user_id, "created_at": link.created_at.isoformat(), "expires_at": link.expires_at.isoformat() if link.expires_at else None})
         return result
+
+
+def update_family_invitation(token_hash: str, member_email: str, status: str) -> bool:
+    with SessionLocal() as session:
+        link = session.scalar(select(FamilyLink).where(FamilyLink.invite_token_hash == token_hash, FamilyLink.status == "Pending"))
+        if link is None or link.invited_email != member_email:
+            return False
+        if link.expires_at:
+            expiry = link.expires_at.replace(tzinfo=timezone.utc) if link.expires_at.tzinfo is None else link.expires_at
+            if expiry <= datetime.now(timezone.utc):
+                link.status = "Expired"
+                session.commit()
+                return False
+        link.status = status
+        session.commit()
+        return True
+
+
+def remove_family_link(link_id: str, user_id: str) -> bool:
+    with SessionLocal() as session:
+        link = session.get(FamilyLink, link_id)
+        if link is None or user_id not in {link.owner_id, link.member_id}:
+            return False
+        if link.status == "Pending" and link.owner_id != user_id:
+            return False
+        link.status = "Revoked" if link.owner_id == user_id and link.status == "Pending" else "Removed"
+        session.commit()
+        return True
+
+
+def set_safety_event_read(event_id: str, owner_id: str, is_read: bool) -> bool:
+    with SessionLocal() as session:
+        event = session.scalar(select(SafetyEvent).where(SafetyEvent.id == event_id, SafetyEvent.owner_id == owner_id, SafetyEvent.event_type == "alert"))
+        if event is None:
+            return False
+        event.is_read = is_read
+        session.commit()
+        return True
+
+
+def delete_safety_event(event_id: str, owner_id: str) -> bool:
+    with SessionLocal() as session:
+        event = session.scalar(select(SafetyEvent).where(SafetyEvent.id == event_id, SafetyEvent.owner_id == owner_id))
+        if event is None:
+            return False
+        session.delete(event)
+        session.commit()
+        return True
 
 
 def linked_user_ids(user_id: str) -> list[str]:

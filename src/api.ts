@@ -1,5 +1,7 @@
 // Vercel deployments use the repository's Render service unless explicitly
 // overridden. Local development continues to require its local API URL.
+import { authenticateLocalAccount, createLocalAccount, hasLocalAccount } from './localAuth'
+
 export const API_ORIGIN = import.meta.env.VITE_API_URL?.replace(/\/$/, '')
   || (import.meta.env.PROD ? 'https://rakshak-api.onrender.com' : null)
 export const API_BASE = API_ORIGIN ? `${API_ORIGIN}/api` : null
@@ -18,6 +20,16 @@ const ACTIVITY_CHANGE_EVENT = 'rakshak:activity-change'
 
 export function getAuthToken(): string | null {
   return window.localStorage.getItem(AUTH_TOKEN_KEY)
+}
+
+export function isLocalAuthSession(token = getAuthToken()): boolean {
+  if (!token?.startsWith('local-session:')) return false
+  const expiresAt = Number(token.split(':')[1])
+  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+    clearStoredAuth()
+    return false
+  }
+  return true
 }
 
 export function getStoredUser(): StoredUser | null {
@@ -72,25 +84,54 @@ export function subscribeAuthChange(callback: () => void): () => void {
 }
 
 export function isAccountApiActive(): boolean {
-  return Boolean(API_BASE && getAuthToken())
+  const token = getAuthToken()
+  return Boolean(API_BASE && token && !isLocalAuthSession(token))
+}
+
+function startLocalSession(user: StoredUser): void {
+  const expiresAt = Date.now() + 7 * 24 * 60 * 60 * 1000
+  setStoredAuth(`local-session:${expiresAt}:${crypto.randomUUID()}`, user)
 }
 
 export async function authenticateWithApi(
   endpoint: 'register' | 'login',
   payload: { name?: string; email: string; password: string; role?: 'Parent' | 'Guardian' },
-): Promise<StoredUser> {
-  if (!API_BASE) throw new Error('Rakshak account service is not configured for this deployment.')
+): Promise<{ user: StoredUser; localOnly: boolean }> {
+  const email = payload.email.trim().toLowerCase()
+  if (endpoint === 'login' && hasLocalAccount(email)) {
+    const user = await authenticateLocalAccount(email, payload.password)
+    if (!user) throw new Error('Email or password is incorrect for the local account on this device.')
+    startLocalSession(user)
+    return { user, localOnly: true }
+  }
+  if (endpoint === 'register' && hasLocalAccount(email)) {
+    throw new Error('A local account with this email already exists on this device. Sign in instead.')
+  }
+  const fallbackToLocal = async (): Promise<{ user: StoredUser; localOnly: true }> => {
+    if (endpoint === 'login') {
+      const user = await authenticateLocalAccount(email, payload.password)
+      if (!user) throw new Error('Account service is unavailable, and no matching local account exists on this device.')
+      startLocalSession(user)
+      return { user, localOnly: true }
+    }
+    if (!payload.name || !payload.role) throw new Error('Full name and family role are required to create an account.')
+    const user = await createLocalAccount({ email, name: payload.name, password: payload.password, role: payload.role })
+    startLocalSession(user)
+    return { user, localOnly: true }
+  }
+  if (!API_BASE) return fallbackToLocal()
   let response: Response
   try {
     response = await fetch(`${API_BASE}/auth/${endpoint}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(4000),
     })
   } catch {
-    throw new Error('Could not reach the Rakshak account service. Check your connection and try again.')
+    return fallbackToLocal()
   }
+  if ([404, 500, 501, 502, 503, 504].includes(response.status)) return fallbackToLocal()
   const data = await response.json().catch(() => null)
   if (!response.ok || typeof data?.token !== 'string' || !data?.user) {
     throw new Error(typeof data?.detail === 'string' ? data.detail : 'Could not authenticate with Rakshak.')
@@ -102,7 +143,7 @@ export async function authenticateWithApi(
     role: data.user.role === 'Guardian' ? 'Guardian' : 'Parent',
   }
   setStoredAuth(data.token, user)
-  return user
+  return { user, localOnly: false }
 }
 
 export async function apiFetch<T = unknown>(
@@ -114,6 +155,9 @@ export async function apiFetch<T = unknown>(
     throw new Error('Rakshak backend API is not configured.')
   }
   const token = getAuthToken()
+  if (isLocalAuthSession(token)) {
+    throw new Error('This profile is stored on this device. Cloud account services are unavailable while using local access.')
+  }
   const headers: Record<string, string> = {}
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   if (token) headers.Authorization = `Bearer ${token}`

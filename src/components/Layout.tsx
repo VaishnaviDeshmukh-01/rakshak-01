@@ -6,7 +6,7 @@ import {
   Siren, UserCheck, Users, X,
 } from 'lucide-react'
 import {
-  API_BASE, clearStoredAuth, getAuthToken, getStoredUser, isAccountApiActive,
+  API_BASE, clearStoredAuth, getAuthToken, getStoredUser, isAccountApiActive, isLocalAuthSession,
   subscribeAuthChange, type StoredUser,
 } from '../api'
 import { resetSyncedSupabaseToken, signOutSupabase, supabase, syncSupabaseSession } from '../auth'
@@ -74,7 +74,11 @@ export function RequireAuth() {
   if (!authBootstrap.ready) {
     return <div className="auth-loading" role="status"><div className="spinner-ring" aria-hidden="true" /><span>Verifying your Rakshak session…</span></div>
   }
-  const hasSession = Boolean(API_BASE && getStoredUser() && getAuthToken())
+  const token = getAuthToken()
+  const localSession = isLocalAuthSession(token)
+  const hasSession = Boolean(
+    getStoredUser() && token && (localSession || (API_BASE && !token.startsWith('local-session:'))),
+  )
   return hasSession
     ? <Outlet />
     : <Navigate to="/login" replace state={{ from: location.pathname, authError: authBootstrap.error }} />
@@ -82,7 +86,7 @@ export function RequireAuth() {
 
 export function AuthSessionBridge({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<AuthBootstrapState>(() => ({
-    ready: Boolean(!supabase && (!API_BASE || !getAuthToken())),
+    ready: Boolean(!supabase && (!API_BASE || !getAuthToken() || isLocalAuthSession())),
     error: null,
   }))
 
@@ -90,7 +94,7 @@ export function AuthSessionBridge({ children }: { children: React.ReactNode }) {
     let active = true
     if (!supabase) {
       const token = getAuthToken()
-      if (!API_BASE || !token) {
+      if (!API_BASE || !token || isLocalAuthSession(token)) {
         if (token && !API_BASE) clearStoredAuth()
         return () => { active = false }
       }
@@ -241,7 +245,7 @@ function Sidebar({
 
   const signOut = async () => {
     const token = getAuthToken()
-    if (API_BASE && token) {
+    if (API_BASE && token && !isLocalAuthSession(token)) {
       await fetch(`${API_BASE}/auth/logout`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
@@ -296,7 +300,7 @@ function Sidebar({
                 <strong>{user.name}</strong>
                 <small>
                   <span className="online-dot" />
-                  {user.role} · {accountApiActive ? 'Synced' : 'Local'}
+                  {user.role} · {accountApiActive ? 'Synced' : isLocalAuthSession() ? 'This device only' : 'Local'}
                 </small>
               </div>
               <button
@@ -388,7 +392,11 @@ export function Shell({ children }: { children?: React.ReactNode }) {
             </div>
             <span className={`status-pill ${accountApiActive ? 'connected' : 'local'}`}>
               <span className="pill-dot" />
-              {accountApiActive ? 'Account Protected · API Connected' : 'Local Screening Mode'}
+              {accountApiActive
+                ? 'Account Protected · API Connected'
+                : isLocalAuthSession()
+                  ? 'Device-only account · no cloud sync'
+                  : 'Local Screening Mode'}
             </span>
           </div>
 

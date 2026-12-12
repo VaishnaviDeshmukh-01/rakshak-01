@@ -20,7 +20,3 @@ services:
         sync: false
       - key: AI_ANALYSIS_MODEL
         value: small-safety-model
-      - key: URL_REPUTATION_URL
-        sync: false
-      - key: URL_REPUTATION_API_KEY
-        sync: false

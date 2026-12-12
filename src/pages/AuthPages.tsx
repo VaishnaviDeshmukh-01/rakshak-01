@@ -405,7 +405,10 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
             <button
               className="primary-btn full auth-submit"
               type="submit"
-              disabled={loading || !usesSupabase || (!recoveryMode && !resetMode && !API_BASE)}
+              // Keep configuration failures actionable: submit() reports a clear
+              // inline message when a service is missing instead of making the
+              // primary action look broken or unresponsive.
+              disabled={loading}
             >
               {recoveryMode ? <Mail size={16} /> : <ShieldCheck size={16} />}
               {loading

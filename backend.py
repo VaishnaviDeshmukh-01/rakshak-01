@@ -51,11 +51,15 @@ from website_scanner import SSRFBlockedError, scan_website
 
 app = FastAPI(title="Rakshak API", version="2.0.0")
 bearer_scheme = HTTPBearer(auto_error=False)
-allowed_origins = [
-    origin.strip()
-    for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")
-    if origin.strip() and origin.strip() != "*"
-]
+allowed_origins = list(dict.fromkeys([
+    *(
+        origin.strip()
+        for origin in os.getenv("CORS_ORIGINS", "").split(",")
+        if origin.strip() and origin.strip() != "*"
+    ),
+    "http://localhost:5173",
+    "https://rakshak-01.vercel.app",
+]))
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,

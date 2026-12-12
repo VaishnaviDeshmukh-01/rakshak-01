@@ -1,4 +1,7 @@
-export const API_ORIGIN = import.meta.env.VITE_API_URL?.replace(/\/$/, '') || null
+// Vercel deployments use the repository's Render service unless explicitly
+// overridden. Local development continues to require its local API URL.
+export const API_ORIGIN = import.meta.env.VITE_API_URL?.replace(/\/$/, '')
+  || (import.meta.env.PROD ? 'https://rakshak-api.onrender.com' : null)
 export const API_BASE = API_ORIGIN ? `${API_ORIGIN}/api` : null
 
 export type StoredUser = {

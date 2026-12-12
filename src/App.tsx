@@ -12,7 +12,7 @@ import { analyzeMessage, type ScanResult } from './safety'
 import { addDemoActivity, type ActivityRecord } from './demoStore'
 import { useSafetyActivity } from './useSafetyActivity'
 import { extractTextFromImage } from './ocr'
-import { signInWithSupabase, signOutSupabase, signUpWithSupabase, supabase, supabaseConfigured, userProfile } from './auth'
+import { requestPasswordReset, signInWithSupabase, signOutSupabase, signUpWithSupabase, supabase, supabaseConfigured, updatePassword, userProfile } from './auth'
 import { AcademyPage, CommunityPage, DigitalArrestPage, EmergencyPage, GuardianPage, GuidedDemoPage, HistoryPage as ActivityHistoryPage, LandingPage, ProductInfoPage, UpiSafetyPage, UrlScannerPage } from './ProductPages'
 
 const API = import.meta.env.VITE_API_URL ? `${import.meta.env.VITE_API_URL.replace(/\/$/, '')}/api` : null
@@ -34,7 +34,9 @@ function Brand() {
 
 function RequireAuth() {
   const location = useLocation()
-  const token = window.localStorage.getItem('rakshak-auth-token')
+  const token = supabaseConfigured
+    ? window.localStorage.getItem('rakshak-user')
+    : window.localStorage.getItem('rakshak-auth-token')
   return token ? <Outlet /> : <Navigate to="/login" replace state={{ from: location.pathname }} />
 }
 
@@ -44,11 +46,14 @@ async function syncSupabaseSession(session: { access_token: string; user: Parame
     window.localStorage.removeItem('rakshak-user')
     return
   }
+  window.localStorage.removeItem('rakshak-auth-token')
+  window.localStorage.removeItem('rakshak-user')
   let appToken = session.access_token
   if (API) {
     const response = await fetch(`${API}/auth/supabase`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ access_token: session.access_token }) })
     const data = await response.json().catch(() => null)
-    if (response.ok && data?.token) appToken = data.token
+    if (!response.ok || !data?.token) throw new Error(data?.detail || 'Could not establish a Rakshak account session.')
+    appToken = data.token
   }
   window.localStorage.setItem('rakshak-auth-token', appToken)
   window.localStorage.setItem('rakshak-user', JSON.stringify(userProfile(session.user)))
@@ -60,7 +65,10 @@ function AuthSessionBridge({ children }: { children: React.ReactNode }) {
     if (!supabase) return
     let active = true
     void supabase.auth.getSession().then(({ data }) => syncSupabaseSession(data.session).catch(() => undefined)).finally(() => { if (active) setReady(true) })
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => { void syncSupabaseSession(session).catch(() => undefined) })
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => { void syncSupabaseSession(session).catch(() => {
+      window.localStorage.removeItem('rakshak-auth-token')
+      window.localStorage.removeItem('rakshak-user')
+    }) })
     return () => { active = false; listener.subscription.unsubscribe() }
   }, [])
   return ready ? <>{children}</> : <div className="auth-loading" role="status">Loading your Rakshak session…</div>
@@ -111,7 +119,7 @@ function Shell() {
           <Route path="/arrest" element={<DigitalArrestPage />} /><Route path="/guardian" element={<GuardianPage />} /><Route path="/community" element={<CommunityPage />} />
           <Route path="/academy" element={<AcademyPage />} /><Route path="/emergency" element={<EmergencyPage />} /><Route path="/history" element={<ActivityHistoryPage />} /><Route path="/family" element={<GuardianPage />} />
         </Route>
-        <Route path="/classic/upi" element={<UpiSafety />} /><Route path="/classic/arrest" element={<DigitalArrest />} /><Route path="/classic/community" element={<Community />} /><Route path="/classic/guardian" element={<Guardian />} /><Route path="/classic/history" element={<HistoryPage />} /><Route path="/classic/demo" element={<GuidedDemo />} /><Route path="/classic/landing" element={<Landing />} />
+        <Route element={<RequireAuth />}><Route path="/classic/upi" element={<UpiSafety />} /><Route path="/classic/arrest" element={<DigitalArrest />} /><Route path="/classic/community" element={<Community />} /><Route path="/classic/guardian" element={<Guardian />} /><Route path="/classic/history" element={<HistoryPage />} /><Route path="/classic/demo" element={<GuidedDemo />} /><Route path="/classic/landing" element={<Landing />} /></Route>
         <Route path="*" element={<NotFound />} />
       </Routes></div>
     </main>
@@ -299,12 +307,28 @@ function Login({ initialMode = 'login' }: { initialMode?: 'login' | 'register' }
   const [password, setPassword] = useState('')
   const [role, setRole] = useState<'Parent' | 'Guardian'>('Parent')
   const [error, setError] = useState('')
+  const [resetMode, setResetMode] = useState(new URLSearchParams(location.search).has('reset'))
+  const [recoveryMode, setRecoveryMode] = useState(false)
+  const [confirmation, setConfirmation] = useState('')
   const usesSupabase = supabaseConfigured
 
   const submit = async () => {
     setError('')
+    setConfirmation('')
     try {
       if (usesSupabase) {
+        if (recoveryMode) {
+          await requestPasswordReset(email)
+          setConfirmation('If an account exists for that email, a password reset link is on its way.')
+          return
+        }
+        if (resetMode) {
+          await updatePassword(password)
+          setResetMode(false)
+          setConfirmation('Password updated. Sign in with your new password.')
+          setMode('login')
+          return
+        }
         const result = mode === 'login' ? await signInWithSupabase(email, password) : await signUpWithSupabase(email, password, name, role)
         if (result.error) throw result.error
         if (!result.data.session || !result.data.user) { setError('Account created. Check your email to confirm the account, then sign in.'); return }
@@ -328,7 +352,7 @@ function Login({ initialMode = 'login' }: { initialMode?: 'login' | 'register' }
     } catch (e) { setError(e instanceof Error ? e.message : 'Authentication failed') }
   }
 
-  return <div className="login-wrap"><section className="login-card"><Brand /><h1>{mode === 'login' ? 'Welcome back' : 'Create your family shield'}</h1><p>{mode === 'login' ? 'Sign in to protect your family across devices.' : 'Create an account to save checks and connect guardians.'}</p>{!usesSupabase && !API && <div className="local-disclaimer">Account service is not configured for this deployment. Add Supabase Auth variables or a deployed API before signing in.</div>}<div className="segmented"><button className={mode === 'login' ? 'active' : ''} onClick={() => setMode('login')}>Sign in</button><button className={mode === 'register' ? 'active' : ''} onClick={() => setMode('register')}>Create account</button></div>{error && <div className="error-state">{error}</div>}<label>Email</label><input value={email} onChange={e => setEmail(e.target.value)} placeholder="you@example.com" autoComplete="email" />{mode === 'register' && <><label>Name</label><input value={name} onChange={e => setName(e.target.value)} placeholder="Full name" autoComplete="name" /><label>Role</label><select value={role} onChange={e => setRole(e.target.value as 'Parent' | 'Guardian')}><option>Parent</option><option>Guardian</option></select></>}<label>Password</label><input type="password" value={password} onChange={e => setPassword(e.target.value)} placeholder="Minimum 8 characters" autoComplete={mode === 'login' ? 'current-password' : 'new-password'} /><button className="primary-btn full" disabled={(!usesSupabase && !API) || password.length < 8 || !email.trim() || (mode === 'register' && !name.trim())} onClick={() => void submit()}>{mode === 'login' ? 'Sign in' : 'Create family shield'}</button><button className="text-btn center" onClick={() => navigate('/demo')}>Try limited demo</button></section></div>
+  return <div className="login-wrap"><section className="login-card"><Brand /><h1>{resetMode ? 'Choose a new password' : recoveryMode ? 'Reset your password' : mode === 'login' ? 'Welcome back' : 'Create your family shield'}</h1><p>{resetMode ? 'Set a new password for your Rakshak account.' : recoveryMode ? 'We’ll email you a secure password reset link.' : mode === 'login' ? 'Sign in to protect your family across devices.' : 'Create an account to save checks and connect guardians.'}</p>{!usesSupabase && !API && <div className="local-disclaimer">Account service is not configured for this deployment. Add Supabase Auth variables or a deployed API before signing in.</div>}{!recoveryMode && !resetMode && <div className="segmented"><button className={mode === 'login' ? 'active' : ''} onClick={() => setMode('login')}>Sign in</button><button className={mode === 'register' ? 'active' : ''} onClick={() => setMode('register')}>Create account</button></div>}{error && <div className="error-state" role="alert">{error}</div>}{confirmation && <div className="success-state" role="status">{confirmation}</div>}<label>Email</label><input type="email" value={email} onChange={e => setEmail(e.target.value)} placeholder="you@example.com" autoComplete="email" />{mode === 'register' && !recoveryMode && !resetMode && <><label>Name</label><input value={name} onChange={e => setName(e.target.value)} placeholder="Full name" autoComplete="name" /><label>Role</label><select value={role} onChange={e => setRole(e.target.value as 'Parent' | 'Guardian')}><option>Parent</option><option>Guardian</option></select></>}{!recoveryMode && <><label>Password</label><input type="password" value={password} onChange={e => setPassword(e.target.value)} placeholder={mode === 'login' && !resetMode ? 'Your password' : 'Minimum 8 characters'} autoComplete={resetMode ? 'new-password' : mode === 'login' ? 'current-password' : 'new-password'} /></>}{resetMode || recoveryMode ? <button className="primary-btn full" disabled={!usesSupabase || !email.trim() || (resetMode && password.length < 8)} onClick={() => void submit()}>{resetMode ? 'Update password' : 'Send reset link'}</button> : <button className="primary-btn full" disabled={(!usesSupabase && !API) || password.length < 8 || !email.trim() || (mode === 'register' && !name.trim())} onClick={() => void submit()}>{mode === 'login' ? 'Sign in' : 'Create family shield'}</button>}{usesSupabase && mode === 'login' && !recoveryMode && !resetMode && <button className="text-btn center" onClick={() => { setError(''); setConfirmation(''); setRecoveryMode(true) }}>Forgot password?</button>}{(recoveryMode || resetMode) && <button className="text-btn center" onClick={() => { setRecoveryMode(false); setResetMode(false) }}>Back to sign in</button>}<button className="text-btn center" onClick={() => navigate('/demo')}>Try limited demo</button></section></div>
 }
 
 function GuidedDemo() {

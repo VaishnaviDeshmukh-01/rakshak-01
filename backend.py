@@ -361,6 +361,19 @@ async def create_scan(payload: ScanRequest, user: dict = Depends(require_user)):
     result = detect_scam(payload.text, payload.media_type)
     result = await apply_optional_ai_layer(payload.text, result)
     record_safety_event("message", result, user["id"])
+    if result.get("risk_score", 0) >= 65:
+        alert_result = {
+            "category": "High-risk safety check",
+            "explanation": f"A linked family member’s safety check was rated {result.get('risk_tier', 'high')} risk. Open Rakshak and contact them through a trusted channel.",
+            "risk_score": result.get("risk_score", 0),
+            "risk_level": result.get("risk_level", "Dangerous"),
+            "risk_tier": result.get("risk_tier", "High"),
+            "severity": "high",
+            "findings": [],
+        }
+        for recipient_id in linked_user_ids(user["id"]):
+            if recipient_id != user["id"]:
+                record_safety_event("alert", alert_result, recipient_id)
     return result
 
 @app.post("/api/urls/check")

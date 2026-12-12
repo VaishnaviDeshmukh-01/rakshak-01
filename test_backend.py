@@ -92,6 +92,23 @@ def test_family_link_fan_outs_alerts_to_connected_account():
     assert any(item['title'] == 'High-risk test alert' for item in guardian_alerts)
 
 
+def test_high_risk_scan_automatically_creates_privacy_preserving_family_alert():
+    owner_headers = auth_headers()
+    guardian_email = f'auto-alert-{uuid4().hex}@example.test'
+    invitation = client.post('/api/family/invitations', json={'name': 'Linked Guardian', 'email': guardian_email}, headers=owner_headers).json()
+    guardian = client.post('/api/auth/register', json={'name': 'Linked Guardian', 'email': guardian_email, 'password': 'linked-password-123', 'role': 'Guardian'})
+    guardian_headers = {'Authorization': f"Bearer {guardian.json()['token']}"}
+    assert client.post('/api/family/invitations/accept', json={'token': invitation['invite_token']}, headers=guardian_headers).status_code == 200
+
+    raw_message = 'CBI police is arresting you. Stay on video call and transfer money immediately. private-original-marker'
+    scan = client.post('/api/scans', json={'text': raw_message, 'media_type': 'text'}, headers=owner_headers)
+    alerts = client.get('/api/alerts', headers=guardian_headers).json()['alerts']
+
+    assert scan.status_code == 200
+    assert any(alert['severity'] == 'high' for alert in alerts)
+    assert raw_message not in str(alerts)
+
+
 def test_fake_kyc_and_otp_patterns_are_flagged():
     kyc = client.post('/api/scans', json={
         'text': 'Your bank KYC will expire today. Update it now or your account will be blocked.',

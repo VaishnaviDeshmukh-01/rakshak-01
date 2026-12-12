@@ -19,6 +19,20 @@ export async function signUpWithSupabase(email: string, password: string, name: 
   return supabase.auth.signUp({ email, password, options: { data: { name, role } } })
 }
 
+export async function requestPasswordReset(email: string): Promise<void> {
+  if (!supabase) throw new Error('Supabase Auth is not configured.')
+  const { error } = await supabase.auth.resetPasswordForEmail(email, {
+    redirectTo: `${window.location.origin}/login?reset=1`,
+  })
+  if (error) throw error
+}
+
+export async function updatePassword(password: string): Promise<void> {
+  if (!supabase) throw new Error('Supabase Auth is not configured.')
+  const { error } = await supabase.auth.updateUser({ password })
+  if (error) throw error
+}
+
 export async function signOutSupabase(): Promise<void> {
   if (supabase) await supabase.auth.signOut()
 }

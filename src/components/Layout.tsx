@@ -9,7 +9,7 @@ import {
   API_BASE, clearStoredAuth, getAuthToken, getStoredUser, isAccountApiActive,
   subscribeAuthChange, type StoredUser,
 } from '../api'
-import { resetSyncedSupabaseToken, signOutSupabase, supabase, supabaseConfigured, syncSupabaseSession } from '../auth'
+import { resetSyncedSupabaseToken, signOutSupabase, supabase, syncSupabaseSession } from '../auth'
 import { useSafetyActivityState } from '../useSafetyActivity'
 import type { RiskFinding } from '../safety'
 import { AuthBootstrapContext, type AuthBootstrapState } from '../authState'
@@ -74,20 +74,42 @@ export function RequireAuth() {
   if (!authBootstrap.ready) {
     return <div className="auth-loading" role="status"><div className="spinner-ring" aria-hidden="true" /><span>Verifying your Rakshak session…</span></div>
   }
-  const hasSession = Boolean(supabaseConfigured && API_BASE && getStoredUser() && getAuthToken())
+  const hasSession = Boolean(API_BASE && getStoredUser() && getAuthToken())
   return hasSession
     ? <Outlet />
     : <Navigate to="/login" replace state={{ from: location.pathname, authError: authBootstrap.error }} />
 }
 
 export function AuthSessionBridge({ children }: { children: React.ReactNode }) {
-  const [state, setState] = useState<AuthBootstrapState>({ ready: !supabaseConfigured, error: null })
+  const [state, setState] = useState<AuthBootstrapState>(() => ({
+    ready: Boolean(!supabase && (!API_BASE || !getAuthToken())),
+    error: null,
+  }))
 
   useEffect(() => {
-    if (!supabase) {
-      return
-    }
     let active = true
+    if (!supabase) {
+      const token = getAuthToken()
+      if (!API_BASE || !token) {
+        if (token && !API_BASE) clearStoredAuth()
+        return () => { active = false }
+      }
+      void fetch(`${API_BASE}/me`, { headers: { Authorization: `Bearer ${token}` } })
+        .then(response => {
+          if (!response.ok) throw new Error('Your session expired. Sign in again.')
+          return response.json()
+        })
+        .then(data => {
+          if (!active) return
+          if (data?.user) window.localStorage.setItem('rakshak-user', JSON.stringify(data.user))
+          setState({ ready: true, error: null })
+        })
+        .catch(error => {
+          clearStoredAuth()
+          if (active) setState({ ready: true, error: error instanceof Error ? error.message : 'Could not restore your Rakshak session.' })
+        })
+      return () => { active = false }
+    }
     const syncSession = async (session: Parameters<typeof syncSupabaseSession>[0], blockRoutes = false) => {
       if (!active) return
       if (blockRoutes) setState({ ready: false, error: null })

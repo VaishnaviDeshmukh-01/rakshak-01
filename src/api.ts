@@ -72,6 +72,36 @@ export function isAccountApiActive(): boolean {
   return Boolean(API_BASE && getAuthToken())
 }
 
+export async function authenticateWithApi(
+  endpoint: 'register' | 'login',
+  payload: { name?: string; email: string; password: string; role?: 'Parent' | 'Guardian' },
+): Promise<StoredUser> {
+  if (!API_BASE) throw new Error('Rakshak account service is not configured for this deployment.')
+  let response: Response
+  try {
+    response = await fetch(`${API_BASE}/auth/${endpoint}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(12000),
+    })
+  } catch {
+    throw new Error('Could not reach the Rakshak account service. Check your connection and try again.')
+  }
+  const data = await response.json().catch(() => null)
+  if (!response.ok || typeof data?.token !== 'string' || !data?.user) {
+    throw new Error(typeof data?.detail === 'string' ? data.detail : 'Could not authenticate with Rakshak.')
+  }
+  const user: StoredUser = {
+    id: String(data.user.id),
+    email: String(data.user.email),
+    name: String(data.user.name),
+    role: data.user.role === 'Guardian' ? 'Guardian' : 'Parent',
+  }
+  setStoredAuth(data.token, user)
+  return user
+}
+
 export async function apiFetch<T = unknown>(
   path: string,
   method: 'GET' | 'POST' | 'PATCH' | 'DELETE' = 'GET',

@@ -64,9 +64,32 @@ def test_duplicate_report_is_counted_not_duplicated():
     assert second.json()['count'] == 2
 
 
-def test_api_does_not_expose_a_second_password_authentication_system():
-    assert client.post('/api/auth/register', json={'email': 'nobody@example.test', 'password': 'does-not-create-account'}).status_code == 404
-    assert client.post('/api/auth/login', json={'email': 'nobody@example.test', 'password': 'does-not-login'}).status_code == 404
+def test_native_account_registration_and_login():
+    email = f'native-auth-{uuid4().hex}@example.test'
+    password = 'SecureTest!Password842'
+    registered = client.post('/api/auth/register', json={
+        'email': email,
+        'name': 'Native Test Account',
+        'password': password,
+        'role': 'Guardian',
+    })
+    assert registered.status_code == 200
+    assert registered.json()['user']['role'] == 'Guardian'
+    assert 'password' not in registered.json()['user']
+    assert client.get('/api/me', headers={'Authorization': f"Bearer {registered.json()['token']}"}).status_code == 200
+
+    duplicate = client.post('/api/auth/register', json={
+        'email': email,
+        'name': 'Duplicate Account',
+        'password': password,
+        'role': 'Parent',
+    })
+    assert duplicate.status_code == 409
+
+    logged_in = client.post('/api/auth/login', json={'email': email, 'password': password})
+    assert logged_in.status_code == 200
+    assert logged_in.json()['user']['email'] == email
+    assert client.post('/api/auth/login', json={'email': email, 'password': 'incorrect-password'}).status_code == 401
 
 
 def test_session_logout_revokes_api_access():

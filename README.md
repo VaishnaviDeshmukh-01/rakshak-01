@@ -20,17 +20,17 @@ py -m pip install -r requirements.txt
 py -m uvicorn backend:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Open `http://localhost:5173`. Account creation and login use Supabase Auth; the FastAPI API validates Supabase access tokens and issues short-lived API sessions for family links and saved activity. The API does not provide a second password registration/login flow.
+Open `http://localhost:5173`. If Supabase variables are configured, the frontend uses Supabase Auth and exchanges its verified session with FastAPI. If they are omitted, the existing FastAPI service provides email/password registration and login using the application database. Both paths use API sessions for family links and saved activity.
 
-### Enable real authentication
+### Enable authentication
 
-1. Create a Supabase project and enable Email/password under **Authentication → Providers**.
-2. Keep email confirmation enabled for production and configure Supabase confirmation/password-reset redirects to the Vercel origin. Disable confirmation only in a non-production test project.
-3. In Vercel, set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` to the Supabase project URL and public publishable (or legacy anon) key. Also set `VITE_API_URL` to the deployed FastAPI origin.
-4. In Render, set `SUPABASE_URL` and `SUPABASE_ANON_KEY` to the same project URL and publishable/anon key, plus `CORS_ORIGINS=https://rakshak-01.vercel.app`. Never use a Supabase secret/service-role key here. Optional: set `GOOGLE_SAFE_BROWSING_API_KEY` for live URL reputation lookups, `AI_ANALYSIS_URL` + `AI_ANALYSIS_API_KEY` for per-scan opt-in AI second opinions, and `RESEND_API_KEY` + `INVITATION_FROM_EMAIL` for family invitation email. Verify the sender domain with Resend before production use.
-5. Apply `migrations/001_rakshak_schema.sql` when provisioning PostgreSQL tables. The migration adds report fields and indexes; it intentionally does not enable `auth.uid()` RLS because these tables are accessed through FastAPI's separate authenticated session. Do not grant browser clients direct access to these tables. Redeploy both services. Sign-up stores the selected Parent/Guardian role in Supabase metadata, then exchanges the verified Supabase session for a Rakshak API session so account history and family links remain scoped.
+1. Deploy the FastAPI service with a durable managed PostgreSQL `DATABASE_URL`, and set `CORS_ORIGINS=https://rakshak-01.vercel.app` (plus any local development origins).
+2. Set Vercel `VITE_API_URL` to the deployed FastAPI origin, without a `/api` suffix. This is required for either authentication path.
+3. **Rakshak-managed accounts (no Supabase):** leave `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` unset. The API handles email/password signup and login and stores salted password verifiers and expiring sessions in PostgreSQL. This mode does not currently send email-verification or password-reset messages; do not treat an email address as verified.
+4. **Optional Supabase Auth:** set Vercel `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` to the project URL and public publishable/legacy anon key; set matching `SUPABASE_URL` and `SUPABASE_ANON_KEY` on Render. Configure email/password and confirmation redirects in Supabase. Never use a Supabase secret/service-role key in the frontend.
+5. Apply `migrations/001_rakshak_schema.sql` when provisioning PostgreSQL tables. It intentionally does not enable browser-side `auth.uid()` RLS because tables are accessed through FastAPI's authenticated session. Do not grant browser clients direct access. Optional services: `GOOGLE_SAFE_BROWSING_API_KEY`, `AI_ANALYSIS_URL` + `AI_ANALYSIS_API_KEY`, and `RESEND_API_KEY` + `INVITATION_FROM_EMAIL` (verify the sender domain first).
 
-The Supabase anon key is public and is used only for Supabase Auth. Never put a Supabase service-role key in Vercel or frontend variables. Application records are accessed through the FastAPI API, not directly from the browser.
+The Supabase publishable/anon key is public and used only for Supabase Auth. Never put a Supabase secret/service-role key in Vercel or frontend variables. Application records are accessed through FastAPI, not directly from the browser.
 
 ## Manual hosting
 
@@ -49,7 +49,7 @@ The React frontend can be hosted on Vercel. The FastAPI backend must be hosted s
 
 1. In Vercel, choose **Add New → Project**, import the same GitHub repository, and select the project root.
 2. Keep the framework preset as **Vite**. Build command: `npm run build`. Output directory: `dist`.
-3. Add `VITE_API_URL`, `VITE_SUPABASE_URL`, and `VITE_SUPABASE_ANON_KEY` as production environment variables. `VITE_API_URL` is the backend origin only, e.g. `https://rakshak-api.onrender.com` (no `/api` suffix).
+3. Add `VITE_API_URL` as a production environment variable. It is the backend origin only, e.g. `https://rakshak-api.onrender.com` (no `/api` suffix). Add the two `VITE_SUPABASE_*` variables only if using Supabase Auth.
 4. Deploy. The included `vercel.json` sends app routes back through `index.html` so direct navigation works.
 5. If Vercel assigns a different production domain, add that exact origin to Render's `CORS_ORIGINS` and redeploy the API.
 
@@ -76,7 +76,7 @@ py -m pytest -q
 
 When `VITE_API_URL` is unset, the frontend uses a transparent local rule-based screening demo and stores demo activity in this browser's local storage. Password strength auditing always runs 100% locally in browser memory and never transmits passwords. The Phishing URL Detector inspects URL structure without opening links and queries Google Safe Browsing only when `GOOGLE_SAFE_BROWSING_API_KEY` is configured.
 
-Setting `VITE_API_URL` enables the FastAPI service, including the SSRF-protected passive Website Security Scanner (`/api/website/scan`), token-authenticated account-scoped history & exportable reports, family links, in-process sliding-window rate limiting, and alerts. Setting the Supabase variables enables email/password authentication; the API verifies the Supabase session through the Supabase Auth user endpoint before issuing its own scoped session, bounded by the verified provider token expiry and bound to the provider's immutable user ID. AI analysis is opt-in per scan and only runs when its provider is configured. Family invite email requires the optional Resend settings above; push notifications are not configured.
+Setting `VITE_API_URL` enables the FastAPI service, including native email/password account endpoints (unless Supabase Auth variables are present), the SSRF-protected passive Website Security Scanner, account-scoped history, family links, rate limiting, and alerts. Native accounts currently lack email verification and password recovery; Supabase Auth provides those flows when configured. AI analysis is opt-in per scan and only runs when its provider is configured. Family invitation email requires the optional Resend settings above; push notifications are not configured.
 
 The frontend manifest supports installation and a text/URL share target on compatible browsers. Shared content is intercepted by the service worker and passed to the scanner in a URL fragment, not a server query string; it is held temporarily in browser session storage until the scanner opens. The app does not open shared links. No offline scan cache or push-notification service worker is provided.
 

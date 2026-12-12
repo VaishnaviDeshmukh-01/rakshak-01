@@ -4,7 +4,7 @@ Rakshak runs as a Vite/React frontend with a FastAPI service. This roadmap recor
 
 ## Implemented in the current repository
 
-- Supabase email/password authentication is the only account credential flow. The API verifies Supabase access tokens and binds local account records to the immutable Supabase user ID. Legacy email collisions fail closed and need a deliberate account migration.
+- Authentication supports Supabase email/password when configured, or native Rakshak email/password accounts otherwise. Native accounts use backend-managed password verifiers and API sessions; email verification and password recovery still require an external email/auth provider and are not implemented for native accounts.
 - Authenticated family invitations use one-time codes, email matching, role checks, seven-day expiry, rejection, revocation, and connected-member removal. Codes must be shared privately; email delivery is not configured.
 - High-risk screens generate derived alerts for the initiating account and connected family accounts. Alert inbox data is persisted and the UI polls for updates; push notifications are not configured.
 - Message OCR uses Tesseract.js in the browser. Scan history stores derived indicators; it does not retain the image or original text. Exact matched URLs are not included in the persisted explanation.

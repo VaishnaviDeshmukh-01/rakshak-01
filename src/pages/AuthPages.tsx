@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { ArrowRight, Check, Eye, EyeOff, LockKeyhole, Mail, ShieldCheck, Users } from 'lucide-react'
-import { API_BASE } from '../api'
+import { API_BASE, authenticateWithApi } from '../api'
 import {
   requestPasswordReset, signInWithSupabase, signUpWithSupabase,
   supabaseConfigured, syncSupabaseSession, updatePassword,
@@ -55,12 +55,12 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
     setError('')
     setConfirmation('')
 
-    if (!usesSupabase) {
-      setError('Supabase Auth is not configured for this deployment. Try the limited demo or contact the administrator.')
+    if (!recoveryMode && !resetMode && !API_BASE) {
+      setError('The Rakshak account service is not configured for this deployment. Contact the administrator.')
       return
     }
-    if (!recoveryMode && !resetMode && !API_BASE) {
-      setError('The Rakshak account API is not configured. Password recovery remains available, but sign-in requires the account API.')
+    if ((recoveryMode || resetMode) && !usesSupabase) {
+      setError('Password recovery is unavailable because this deployment uses Rakshak-managed accounts. Contact the administrator for help.')
       return
     }
 
@@ -125,6 +125,15 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
       }
 
       const cleanEmail = email.trim()
+      if (!usesSupabase) {
+        await authenticateWithApi(mode === 'login' ? 'login' : 'register', {
+          email: cleanEmail,
+          password,
+          ...(mode === 'register' ? { name: name.trim(), role } : {}),
+        })
+        navigate(routeState?.from || '/dashboard', { replace: true })
+        return
+      }
       const result = mode === 'login'
         ? await signInWithSupabase(cleanEmail, password)
         : await signUpWithSupabase(cleanEmail, password, name.trim(), role)
@@ -223,11 +232,9 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
                   : 'Register to persist scan reports, security scores, and guardian alerts.'}
           </p>
 
-          {(!usesSupabase || (!API_BASE && !recoveryMode && !resetMode)) && (
+          {!API_BASE && !recoveryMode && !resetMode && (
             <div className="local-disclaimer">
-              {!usesSupabase
-                ? 'Supabase Auth (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) is not configured in this deployment. You can still explore the '
-                : 'The Rakshak API (VITE_API_URL) is not configured; account access is unavailable. You can still explore the '}
+              {'Rakshak account service (VITE_API_URL) is not configured in this deployment. You can still explore the '}
               <button type="button" className="inline-link" onClick={() => navigate('/demo')}>
                 guided local demo
               </button>

@@ -412,6 +412,22 @@ def user_email_exists(email: str) -> bool:
         return session.scalar(select(UserAccount.id).where(UserAccount.email == email).limit(1)) is not None
 
 
+def get_user_credentials_by_email(email: str) -> dict | None:
+    """Return password verifier fields for backend authentication only."""
+    with SessionLocal() as session:
+        user = session.scalar(select(UserAccount).where(UserAccount.email == email).limit(1))
+        if user is None:
+            return None
+        return {
+            "id": user.id,
+            "name": user.name,
+            "email": user.email,
+            "role": user.role,
+            "password_hash": user.password_hash,
+            "password_salt": user.password_salt,
+        }
+
+
 def create_user(email: str, name: str, role: str, password_hash: str, password_salt: str, user_id: str) -> dict:
     with SessionLocal() as session:
         user = UserAccount(id=user_id, email=email, name=name, role=role, password_hash=password_hash, password_salt=password_salt)

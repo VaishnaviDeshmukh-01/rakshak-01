@@ -33,6 +33,7 @@ from storage import (
     get_analytics,
     get_safety_event,
     get_user_by_id,
+    get_user_credentials_by_email,
     get_user_for_session,
     linked_user_ids,
     list_community_reports,
@@ -70,6 +71,8 @@ RATE_LIMIT_WINDOW_SECONDS = 60
 RATE_LIMITS = {
     "/api/website/scan": (20, "website-scan"),
     "/api/auth/supabase": (30, "auth-exchange"),
+    "/api/auth/register": (8, "auth-register"),
+    "/api/auth/login": (12, "auth-login"),
     "/api/family/invitations": (30, "family-invite"),
 }
 DEFAULT_RATE_LIMIT = (120, "api-default")
@@ -165,6 +168,18 @@ class SupabaseExchangeRequest(BaseModel):
     access_token: str = Field(min_length=20, max_length=10000)
 
 
+class RegisterRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=8, max_length=128)
+    role: Literal["Parent", "Guardian"]
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+
+
 class ProfileUpdateRequest(BaseModel):
     name: str = Field(min_length=2, max_length=100)
     role: Literal["Parent", "Guardian"]
@@ -192,6 +207,11 @@ def hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
     password_salt = salt or secrets.token_hex(16)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode(), password_salt.encode(), 120000).hex()
     return digest, password_salt
+
+
+def password_matches(password: str, password_hash: str, salt: str) -> bool:
+    candidate, _ = hash_password(password, salt)
+    return secrets.compare_digest(candidate, password_hash)
 
 
 def require_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)) -> dict:
@@ -649,6 +669,39 @@ def exchange_supabase_session(payload: SupabaseExchangeRequest):
         user = create_user(email, name, role, password_hash, salt, user_id)
     safe_user = {key: user[key] for key in ("id", "name", "email", "role")}
     return {"token": issue_session(user["id"], _supabase_access_token_expiry(payload.access_token)), "user": safe_user}
+
+
+@app.post("/api/auth/register")
+def register_account(payload: RegisterRequest):
+    """Create a Rakshak account without a third-party identity provider."""
+    email = normalize_email(payload.email)
+    name = payload.name.strip()
+    if len(name) < 2:
+        raise HTTPException(status_code=422, detail="Enter your full name (at least 2 characters).")
+    if user_email_exists(email):
+        raise HTTPException(status_code=409, detail="An account with this email already exists. Sign in instead.")
+    password_hash, salt = hash_password(payload.password)
+    try:
+        user = create_user(email, name, payload.role, password_hash, salt, str(UUID(int=secrets.randbits(128))))
+    except Exception as error:
+        # Handle a concurrent registration racing the uniqueness check without
+        # exposing database details or creating a partial account.
+        if user_email_exists(email):
+            raise HTTPException(status_code=409, detail="An account with this email already exists. Sign in instead.") from error
+        raise
+    safe_user = {key: user[key] for key in ("id", "name", "email", "role")}
+    return {"token": issue_session(user["id"]), "user": safe_user}
+
+
+@app.post("/api/auth/login")
+def login_account(payload: LoginRequest):
+    email = normalize_email(payload.email)
+    account = get_user_credentials_by_email(email)
+    # Keep the failure indistinguishable for unknown emails and incorrect passwords.
+    if account is None or not password_matches(payload.password, account["password_hash"], account["password_salt"]):
+        raise HTTPException(status_code=401, detail="Email or password is incorrect.")
+    user = {key: account[key] for key in ("id", "name", "email", "role")}
+    return {"token": issue_session(user["id"]), "user": user}
 
 
 @app.get("/api/me")

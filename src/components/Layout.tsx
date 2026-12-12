@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
 import { Navigate, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
   Activity, Bell, BookOpen, CreditCard, Globe, History, Home, KeyRound,
@@ -12,6 +12,7 @@ import {
 import { resetSyncedSupabaseToken, signOutSupabase, supabase, supabaseConfigured, syncSupabaseSession } from '../auth'
 import { useSafetyActivityState } from '../useSafetyActivity'
 import type { RiskFinding } from '../safety'
+import { AuthBootstrapContext, type AuthBootstrapState } from '../authState'
 
 export function Brand() {
   return (
@@ -68,49 +69,83 @@ export function FindingCard({ finding }: { finding: RiskFinding }) {
 export function RequireAuth() {
   const location = useLocation()
   const [, setTick] = useState(0)
+  const authBootstrap = useContext(AuthBootstrapContext)
   useEffect(() => subscribeAuthChange(() => setTick(t => t + 1)), [])
-  const hasSession = supabaseConfigured ? Boolean(getStoredUser() && getAuthToken()) : Boolean(getAuthToken())
-  return hasSession ? <Outlet /> : <Navigate to="/login" replace state={{ from: location.pathname }} />
+  if (!authBootstrap.ready) {
+    return <div className="auth-loading" role="status"><div className="spinner-ring" aria-hidden="true" /><span>Verifying your Rakshak session…</span></div>
+  }
+  const hasSession = Boolean(supabaseConfigured && API_BASE && getStoredUser() && getAuthToken())
+  return hasSession
+    ? <Outlet />
+    : <Navigate to="/login" replace state={{ from: location.pathname, authError: authBootstrap.error }} />
 }
 
 export function AuthSessionBridge({ children }: { children: React.ReactNode }) {
-  const [ready, setReady] = useState(!supabaseConfigured)
+  const [state, setState] = useState<AuthBootstrapState>({ ready: !supabaseConfigured, error: null })
 
   useEffect(() => {
-    if (!supabase) return
+    if (!supabase) {
+      return
+    }
     let active = true
-    void supabase.auth
-      .getSession()
-      .then(({ data }) => syncSupabaseSession(data.session).catch(() => undefined))
-      .finally(() => {
-        if (active) setReady(true)
-      })
+    const syncSession = async (session: Parameters<typeof syncSupabaseSession>[0], blockRoutes = false) => {
+      if (!active) return
+      if (blockRoutes) setState({ ready: false, error: null })
+      try {
+        await syncSupabaseSession(session)
+        if (active) setState({ ready: true, error: null })
+      } catch (error) {
+        clearStoredAuth()
+        if (active) {
+          setState({
+            ready: true,
+            error: error instanceof Error ? error.message : 'Could not verify your Rakshak account session.',
+          })
+        }
+      }
+    }
 
     const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
       if (event === 'INITIAL_SESSION') return
       if (event === 'PASSWORD_RECOVERY') {
         window.sessionStorage.setItem('rakshak-password-recovery', '1')
       }
-      void syncSupabaseSession(session).catch(() => {
-        clearStoredAuth()
-      })
+      void syncSession(session)
     })
+
+    void supabase.auth
+      .getSession()
+      .then(({ data, error }) => {
+        if (error) throw error
+        return syncSession(data.session, true)
+      })
+      .catch(error => {
+        clearStoredAuth()
+        if (active) {
+          setState({
+            ready: true,
+            error: error instanceof Error ? error.message : 'Could not restore your authentication session.',
+          })
+        }
+      })
+
     return () => {
       active = false
+      resetSyncedSupabaseToken()
       listener.subscription.unsubscribe()
     }
   }, [])
 
-  if (!ready) {
-    return (
-      <div className="auth-loading" role="status">
-        <div className="spinner-ring" aria-hidden="true" />
-        <span>Verifying your Rakshak session…</span>
-      </div>
-    )
-  }
-
-  return <>{children}</>
+  return (
+    <AuthBootstrapContext.Provider value={state}>
+      {state.ready ? children : (
+        <div className="auth-loading" role="status">
+          <div className="spinner-ring" aria-hidden="true" />
+          <span>Verifying your Rakshak session…</span>
+        </div>
+      )}
+    </AuthBootstrapContext.Provider>
+  )
 }
 
 function getInitials(name?: string | null): string {

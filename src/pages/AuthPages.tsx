@@ -1,17 +1,30 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { ArrowRight, Eye, EyeOff, LockKeyhole, ShieldCheck } from 'lucide-react'
-import { API_BASE, setStoredAuth, type StoredUser } from '../api'
+import { ArrowRight, Check, Eye, EyeOff, LockKeyhole, Mail, ShieldCheck, Users } from 'lucide-react'
+import { API_BASE } from '../api'
 import {
   requestPasswordReset, signInWithSupabase, signUpWithSupabase,
-  supabaseConfigured, updatePassword, userProfile,
+  supabaseConfigured, syncSupabaseSession, updatePassword,
 } from '../auth'
 import { Brand } from '../components/Layout'
+import { useAuthBootstrapStatus } from '../authState'
 import { analyzePasswordStrength } from '../passwordSafety'
+
+function readableAuthError(error: unknown): string {
+  const message = error instanceof Error ? error.message : 'Authentication failed. Please try again.'
+  if (/invalid login credentials/i.test(message)) return 'That email and password do not match. Check them and try again.'
+  if (/email not confirmed/i.test(message)) return 'Verify your email address using the link we sent, then sign in.'
+  if (/failed to fetch|network|timed out|timeout/i.test(message)) {
+    return 'We could not reach an authentication service. Check your connection and try again.'
+  }
+  return message
+}
 
 export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | 'register' }) {
   const navigate = useNavigate()
   const location = useLocation()
+  const routeState = location.state as { from?: string; authError?: string } | null
+  const authBootstrap = useAuthBootstrapStatus()
   const [mode, setMode] = useState<'login' | 'register'>(initialMode)
   const [name, setName] = useState('')
   const [email, setEmail] = useState('')
@@ -22,10 +35,11 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
   const [termsAccepted, setTermsAccepted] = useState(false)
   const [loading, setLoading] = useState(false)
   const [role, setRole] = useState<'Parent' | 'Guardian'>('Parent')
-  const [error, setError] = useState('')
+  const [error, setError] = useState(routeState?.authError || authBootstrap.error || '')
   const [confirmation, setConfirmation] = useState('')
   const [recoveryMode, setRecoveryMode] = useState(false)
   const [resetDismissed, setResetDismissed] = useState(false)
+  const submitLock = useRef(false)
   const resetMode =
     !resetDismissed &&
     (new URLSearchParams(location.search).has('reset') ||
@@ -37,12 +51,16 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
   const strengthLabel = !password ? 'Enter a password' : pwAnalysis.tier
 
   const submit = async () => {
-    if (loading) return
+    if (loading || submitLock.current) return
     setError('')
     setConfirmation('')
 
-    if (!usesSupabase || !API_BASE) {
-      setError('Supabase Auth and the Rakshak API must both be configured to sign in or register.')
+    if (!usesSupabase) {
+      setError('Supabase Auth is not configured for this deployment. Try the limited demo or contact the administrator.')
+      return
+    }
+    if (!recoveryMode && !resetMode && !API_BASE) {
+      setError('The Rakshak account API is not configured. Password recovery remains available, but sign-in requires the account API.')
       return
     }
 
@@ -56,6 +74,10 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
     if (!recoveryMode) {
       if (password.length < 8) {
         setError('Use a password with at least 8 characters.')
+        return
+      }
+      if ((mode === 'register' || resetMode) && (pwAnalysis.score < 45 || !pwAnalysis.checks.notCommon || !pwAnalysis.checks.noWeakPattern)) {
+        setError('Choose a stronger password: avoid common words, personal details, repeated characters, and keyboard sequences.')
         return
       }
     }
@@ -81,6 +103,7 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
       }
     }
 
+    submitLock.current = true
     setLoading(true)
     try {
       if (recoveryMode) {
@@ -123,40 +146,23 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
         return
       }
 
-      if (!result.data.session) {
+      if (!result.data.session && mode === 'register') {
         setConfirmation('Account created! Check your email inbox to verify your address before signing in.')
         setMode('login')
         setPassword('')
         setConfirmPassword('')
         return
       }
-
-      const fallbackProfile = userProfile(result.data.user)
-      const exchange = await fetch(`${API_BASE}/auth/supabase`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ access_token: result.data.session.access_token }),
-      })
-      const exchangeData = await exchange.json().catch(() => null)
-      if (!exchange.ok || !exchangeData?.token) {
-        throw new Error(exchangeData?.detail || 'Account service could not establish an API session.')
+      if (!result.data.session) {
+        throw new Error('Sign-in did not return an active session. Verify your email address and try again.')
       }
-
-      const storedProfile: StoredUser = exchangeData.user
-        ? {
-            id: String(exchangeData.user.id),
-            email: String(exchangeData.user.email),
-            name: String(exchangeData.user.name),
-            role: exchangeData.user.role === 'Guardian' ? 'Guardian' : 'Parent',
-          }
-        : fallbackProfile
-
-      setStoredAuth(exchangeData.token, storedProfile)
-      const destination = (location.state as { from?: string } | null)?.from || '/dashboard'
+      await syncSupabaseSession(result.data.session)
+      const destination = routeState?.from || '/dashboard'
       navigate(destination, { replace: true })
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed. Please try again.')
+      setError(readableAuthError(err))
     } finally {
+      submitLock.current = false
       setLoading(false)
     }
   }
@@ -172,11 +178,30 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
         </button>
       </div>
 
-      <div className="login-wrap">
+      <main className="auth-layout">
+        <section className="auth-story" aria-label="Rakshak family protection">
+          <span className="auth-story-kicker"><ShieldCheck size={15} /> FAMILY CYBER SAFETY</span>
+          <h2>Feel safer about the messages and payments that matter.</h2>
+          <p>Rakshak helps your family pause, understand warning signs, and ask a trusted person before acting.</p>
+          <div className="auth-story-visual" aria-hidden="true">
+            <div className="auth-orbit auth-orbit-one" />
+            <div className="auth-orbit auth-orbit-two" />
+            <div className="auth-shield"><ShieldCheck size={54} strokeWidth={1.5} /></div>
+            <span className="auth-float auth-float-top"><LockKeyhole size={15} /> Private by design</span>
+            <span className="auth-float auth-float-bottom"><Users size={15} /> Protection, together</span>
+          </div>
+          <div className="auth-trust-list">
+            <span><Check size={15} /> Clear, explainable safety signals</span>
+            <span><Check size={15} /> Family alerts share summaries—not messages</span>
+            <span><Check size={15} /> Never ask for your UPI PIN or OTP</span>
+          </div>
+          <div className="auth-story-footer"><span className="auth-live-dot" /> Screening aid, not a guarantee</div>
+        </section>
+
         <section className="login-card auth-card" aria-label="Authentication">
           <div className="auth-badge">
             <LockKeyhole size={14} />
-            <span>Zero plaintext storage · Encrypted session exchange</span>
+            <span>{resetMode ? 'SECURE ACCOUNT RECOVERY' : 'YOUR FAMILY’S SAFETY, IN ONE PLACE'}</span>
           </div>
 
           <h1>
@@ -198,9 +223,11 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
                   : 'Register to persist scan reports, security scores, and guardian alerts.'}
           </p>
 
-          {(!usesSupabase || !API_BASE) && (
+          {(!usesSupabase || (!API_BASE && !recoveryMode && !resetMode)) && (
             <div className="local-disclaimer">
-              Supabase Auth (`VITE_SUPABASE_URL` / `VITE_SUPABASE_ANON_KEY`) and Backend API (`VITE_API_URL`) are not configured in this environment. You can still explore the{' '}
+              {!usesSupabase
+                ? 'Supabase Auth (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) is not configured in this deployment. You can still explore the '
+                : 'The Rakshak API (VITE_API_URL) is not configured; account access is unavailable. You can still explore the '}
               <button type="button" className="inline-link" onClick={() => navigate('/demo')}>
                 guided local demo
               </button>
@@ -209,9 +236,11 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
           )}
 
           {!recoveryMode && !resetMode && (
-            <div className="segmented two-col">
+            <div className="auth-mode-switch" role="tablist" aria-label="Account access">
               <button
                 type="button"
+                role="tab"
+                aria-selected={mode === 'login'}
                 className={mode === 'login' ? 'active' : ''}
                 onClick={() => {
                   setMode('login')
@@ -223,6 +252,8 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={mode === 'register'}
                 className={mode === 'register' ? 'active' : ''}
                 onClick={() => {
                   setMode('register')
@@ -280,7 +311,7 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
                   required
                 />
 
-                <label htmlFor="auth-role">Family protection role</label>
+                <label htmlFor="auth-role">I’m joining as</label>
                 <select
                   id="auth-role"
                   value={role}
@@ -319,7 +350,7 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
                   <>
                     <div className="password-strength" aria-live="polite">
                       <span className={`strength-meter strength-${strengthSegment}`} />
-                      <span>Strength: {strengthLabel}</span>
+                      <span>Password strength: {strengthLabel}</span>
                     </div>
 
                     <label htmlFor="auth-confirm-password">
@@ -348,8 +379,9 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
                 )}
 
                 {mode === 'register' && !resetMode && (
-                  <label className="terms-check">
+                  <div className="terms-check">
                     <input
+                      aria-label="I agree to the Terms of Use and Privacy Notice"
                       type="checkbox"
                       checked={termsAccepted}
                       onChange={e => setTermsAccepted(e.target.checked)}
@@ -365,7 +397,7 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
                       </button>
                       .
                     </span>
-                  </label>
+                  </div>
                 )}
               </>
             )}
@@ -373,17 +405,9 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
             <button
               className="primary-btn full auth-submit"
               type="submit"
-              disabled={
-                loading ||
-                !usesSupabase ||
-                !API_BASE ||
-                (!resetMode && !email.trim()) ||
-                (!recoveryMode && password.length < 8) ||
-                (resetMode && !confirmPassword) ||
-                (mode === 'register' && !recoveryMode && !resetMode && (!name.trim() || !confirmPassword || !termsAccepted))
-              }
+              disabled={loading || !usesSupabase || (!recoveryMode && !resetMode && !API_BASE)}
             >
-              <ShieldCheck size={16} />
+              {recoveryMode ? <Mail size={16} /> : <ShieldCheck size={16} />}
               {loading
                 ? 'Please wait…'
                 : resetMode
@@ -410,6 +434,23 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
                 Forgot password?
               </button>
             )}
+            {!recoveryMode && !resetMode && (
+              <span className="auth-switch-prompt">
+                {mode === 'login' ? 'New to Rakshak?' : 'Already have an account?'}{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode(mode === 'login' ? 'register' : 'login')
+                    setError('')
+                    setConfirmation('')
+                    setPassword('')
+                    setConfirmPassword('')
+                  }}
+                >
+                  {mode === 'login' ? 'Create account' : 'Sign in'}
+                </button>
+              </span>
+            )}
             {(recoveryMode || resetMode) && (
               <button
                 className="text-btn"
@@ -427,7 +468,7 @@ export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | '
             )}
           </div>
         </section>
-      </div>
+      </main>
     </div>
   )
 }

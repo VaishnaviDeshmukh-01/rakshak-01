@@ -56,44 +56,72 @@ export function userProfile(user: User): { id: string; email: string; name: stri
 }
 
 let syncedSupabaseAccessToken: string | null = null
+const pendingSessionExchanges = new Map<string, Promise<void>>()
+let sessionGeneration = 0
 
 export function resetSyncedSupabaseToken(): void {
+  sessionGeneration += 1
   syncedSupabaseAccessToken = null
+  pendingSessionExchanges.clear()
 }
 
 export async function syncSupabaseSession(
   session: { access_token: string; user: User } | null,
 ): Promise<void> {
   if (!session) {
-    syncedSupabaseAccessToken = null
+    resetSyncedSupabaseToken()
     clearStoredAuth()
     return
   }
   if (syncedSupabaseAccessToken === session.access_token && getAuthToken() && getStoredUser()) {
     return
   }
-  if (!API_BASE) {
-    clearStoredAuth()
-    throw new Error('Rakshak account API is not configured for this deployment.')
+  const pending = pendingSessionExchanges.get(session.access_token)
+  if (pending) return pending
+
+  const generation = sessionGeneration
+  const exchange = (async () => {
+    if (!API_BASE) {
+      clearStoredAuth()
+      throw new Error('Rakshak account API is not configured for this deployment.')
+    }
+    let response: Response
+    try {
+      response = await fetch(`${API_BASE}/auth/supabase`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ access_token: session.access_token }),
+        signal: AbortSignal.timeout(10000),
+      })
+    } catch {
+      clearStoredAuth()
+      throw new Error('Could not reach the Rakshak account API. Check your connection and try again.')
+    }
+    const data = await response.json().catch(() => null)
+    if (!response.ok || !data?.token) {
+      clearStoredAuth()
+      throw new Error(data?.detail || 'Could not establish a Rakshak account session.')
+    }
+    if (generation !== sessionGeneration) {
+      throw new Error('Your authentication session changed. Sign in again to continue.')
+    }
+    const profile: StoredUser = data.user
+      ? {
+          id: String(data.user.id),
+          email: String(data.user.email),
+          name: String(data.user.name),
+          role: data.user.role === 'Guardian' ? 'Guardian' : 'Parent',
+        }
+      : userProfile(session.user)
+    setStoredAuth(data.token, profile)
+    syncedSupabaseAccessToken = session.access_token
+  })()
+  pendingSessionExchanges.set(session.access_token, exchange)
+  try {
+    await exchange
+  } finally {
+    if (pendingSessionExchanges.get(session.access_token) === exchange) {
+      pendingSessionExchanges.delete(session.access_token)
+    }
   }
-  const response = await fetch(`${API_BASE}/auth/supabase`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ access_token: session.access_token }),
-  })
-  const data = await response.json().catch(() => null)
-  if (!response.ok || !data?.token) {
-    clearStoredAuth()
-    throw new Error(data?.detail || 'Could not establish a Rakshak account session.')
-  }
-  const profile: StoredUser = data.user
-    ? {
-        id: String(data.user.id),
-        email: String(data.user.email),
-        name: String(data.user.name),
-        role: data.user.role === 'Guardian' ? 'Guardian' : 'Parent',
-      }
-    : userProfile(session.user)
-  setStoredAuth(data.token, profile)
-  syncedSupabaseAccessToken = session.access_token
 }
